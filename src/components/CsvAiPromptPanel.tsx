@@ -16,15 +16,18 @@ import {
 } from 'lucide-react';
 import {
   AiSelectionConfig,
+  ALL_PLATFORMS,
   AnalysisMode,
   AnalyticsRow,
   BrandProfile,
   CsvAiChartSpec,
   CsvAiConversationItem,
   CsvAiPromptResponse,
+  SocialPlatform,
 } from '../types/bloom';
 import { buildCsvPromptContext } from '../utils/csvAnalytics';
 import { extractSseEvents, readResponseError } from '../utils/safeApi';
+import { PlatformIcon } from './PlatformIcon';
 
 interface CsvAiPromptPanelProps {
   scopeKey: string;
@@ -36,6 +39,9 @@ interface CsvAiPromptPanelProps {
   brand: BrandProfile | null;
   analysisMode: AnalysisMode;
   focusedPlatform?: string;
+  selectedPlatforms?: SocialPlatform[];
+  uploadedButUnselectedPlatforms?: SocialPlatform[];
+  onIncludePlatform?: (platform: SocialPlatform) => void;
   aiConfig?: AiSelectionConfig;
   extraContext?: Record<string, unknown>;
   quickPrompts?: string[];
@@ -301,6 +307,9 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
   brand,
   analysisMode,
   focusedPlatform,
+  selectedPlatforms = [],
+  uploadedButUnselectedPlatforms = [],
+  onIncludePlatform,
   aiConfig,
   extraContext,
   quickPrompts = DEFAULT_QUICK_PROMPTS,
@@ -323,6 +332,28 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
     };
   }, [scopeKey]);
 
+  // Detect if draft input mentions any social platform NOT currently in selectedPlatforms
+  const mentionedUnselectedPlatforms = useMemo(() => {
+    const q = input.toLowerCase();
+    if (!q.trim() || selectedPlatforms.length === 0) return [];
+    const activeSet = new Set(selectedPlatforms.map((p) => p.toLowerCase()));
+    const matches: SocialPlatform[] = [];
+    for (const p of ALL_PLATFORMS) {
+      if (activeSet.has(p.toLowerCase())) continue;
+      if (p === 'YouTube Shorts') {
+        if (/\byoutube shorts\b|\byt shorts\b|\bshorts\b/i.test(q)) matches.push(p);
+      } else if (p === 'YouTube') {
+        if (/\byoutube\b/i.test(q) && !/\byoutube shorts\b/i.test(q)) matches.push(p);
+      } else if (p === 'X') {
+        if (/\btwitter\b|\bx\.com\b|\bon x\b|\bx platform\b|\bcompare x\b/i.test(q)) matches.push(p);
+      } else {
+        const rx = new RegExp(`\\b${p.toLowerCase()}\\b`, 'i');
+        if (rx.test(q)) matches.push(p);
+      }
+    }
+    return matches;
+  }, [input, selectedPlatforms]);
+
   const csvPayload = useMemo(
     () =>
       buildCsvPromptContext(rows, {
@@ -330,9 +361,28 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
         scopeLabel: workspaceSection,
         totalRowsInCsv: totalRowsInCsv ?? rows.length,
         dateFilterLabel: dateFilterLabel || 'All dates',
-        extraContext,
+        extraContext: {
+          ...extraContext,
+          selectedPlatforms:
+            selectedPlatforms.length > 0
+              ? selectedPlatforms
+              : focusedPlatform
+              ? [focusedPlatform]
+              : [],
+          uploadedButUnselectedPlatforms,
+        },
       }),
-    [rows, datasetName, workspaceSection, totalRowsInCsv, dateFilterLabel, extraContext]
+    [
+      rows,
+      datasetName,
+      workspaceSection,
+      totalRowsInCsv,
+      dateFilterLabel,
+      extraContext,
+      selectedPlatforms,
+      focusedPlatform,
+      uploadedButUnselectedPlatforms,
+    ]
   );
 
   const handleCancel = () => {
@@ -391,6 +441,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
           workspaceSection,
           analysisMode,
           focusedPlatform,
+          selectedPlatforms,
           brand,
           csvContext: csvPayload,
           history: priorHistory,
@@ -503,6 +554,19 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
             <span className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-cyan-700 dark:text-cyan-300 tabular-nums">
               {rows.length.toLocaleString()} rows · {workspaceSection}
             </span>
+            {selectedPlatforms.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {selectedPlatforms.map((plat) => (
+                  <span
+                    key={plat}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-200"
+                  >
+                    <PlatformIcon platform={plat} size={11} />
+                    {plat}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
             Interactive Q&amp;A grounded strictly in <span className="font-medium text-slate-700 dark:text-slate-300">{datasetName}</span>
@@ -781,6 +845,40 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
             </div>
           ))}
           <div ref={bottomRef} />
+        </div>
+      )}
+
+      {/* Unselected platform confirmation helper */}
+      {mentionedUnselectedPlatforms.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/70 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              <strong>{mentionedUnselectedPlatforms.join(', ')}</strong> {mentionedUnselectedPlatforms.length === 1 ? 'is' : 'are'} not currently included in your selected platforms. Would you like to include{' '}
+              {mentionedUnselectedPlatforms.length === 1 ? 'it' : 'them'}?
+            </span>
+          </div>
+          {onIncludePlatform && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {mentionedUnselectedPlatforms.map((plat) => {
+                const hasUploadedData = uploadedButUnselectedPlatforms.includes(plat);
+                return (
+                  <button
+                    key={plat}
+                    type="button"
+                    onClick={() => onIncludePlatform(plat)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-amber-400/60 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-[#0D1528] dark:text-amber-200"
+                  >
+                    <PlatformIcon platform={plat} size={11} />
+                    <span>
+                      Include {plat}
+                      {hasUploadedData ? ' (Dataset Ready)' : ''}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

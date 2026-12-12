@@ -1097,6 +1097,8 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
       goal = 'Engagement & Conversions',
       analysisMode = 'cross',
       focusedPlatform = '',
+      selectedPlatforms = [],
+      datasetToPlatformMapping = null,
       brand = null,
     } = req.body as {
       summary: Record<string, unknown>;
@@ -1106,6 +1108,8 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
       goal?: string;
       analysisMode?: 'cross' | 'individual';
       focusedPlatform?: string;
+      selectedPlatforms?: string[];
+      datasetToPlatformMapping?: Record<string, string> | null;
       brand?: IncomingBrand | null;
     };
 
@@ -1113,15 +1117,22 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'No analytics summary data provided.' });
     }
 
+    const activePlatList = Array.isArray(selectedPlatforms) && selectedPlatforms.length > 0
+      ? selectedPlatforms
+      : focusedPlatform
+      ? [focusedPlatform]
+      : [];
+
     const scopeDirective = formatAnalysisScopeDirective(
       analysisMode,
       focusedPlatform,
-      focusedPlatform ? [focusedPlatform] : []
+      activePlatList
     );
 
     const prompt = `Analyze the following verified social media performance dataset (computed directly from the user's uploaded spreadsheet/CSV).
 Goal: ${goal}
-${analysisMode === 'individual' && focusedPlatform ? `ISOLATED PLATFORM FOCUS: ${focusedPlatform} ONLY.` : 'CROSS-PLATFORM OVERVIEW'}
+${analysisMode === 'individual' && focusedPlatform ? `ISOLATED PLATFORM FOCUS: ${focusedPlatform} ONLY.` : `CROSS-PLATFORM DATASET COMPARISON (${activePlatList.join(' vs ') || 'All Uploaded Platforms'})`}
+${datasetToPlatformMapping ? `DATASET TO PLATFORM MAPPING:\n${JSON.stringify(datasetToPlatformMapping, null, 2)}` : ''}
 ${formatBrandContext(brand)}
 ${scopeDirective}
 VERIFIED DATASET SUMMARY:
@@ -1137,9 +1148,10 @@ TOP & SAMPLE POSTS:
 ${JSON.stringify(sampleRows.slice(0, 25), null, 2)}
 
 Instructions:
-- Never fabricate metrics not present in the JSON above. If platform-specific metrics like watch time, CTR, or posting hour are absent, state that clearly rather than inventing numbers.
+- Never fabricate metrics not present in the JSON above. If platform-specific metrics like watch time, CTR, saves, follower growth, impressions, or posting hour are absent, state that clearly rather than inventing numbers.
+- Respect metric compatibility: do not equate Instagram/Facebook Reach, YouTube Views, and LinkedIn Impressions as identical metrics — call out each platform's own exposure metric definition explicitly.
 - Clearly separate verified statistical findings (verifiedFindings) from AI-generated estimates/hypotheses (aiEstimates).
-- Provide a 4-phase Goal-Based Strategy Roadmap (Phase 1 – Research & Foundation, Phase 2 – Content Development, Phase 3 – Growth & Distribution, Phase 4 – Performance Optimization) grounded in these actual numbers${analysisMode === 'individual' && focusedPlatform ? ` and tailored strictly to ${focusedPlatform}` : ''}.`;
+- Provide a 4-phase Goal-Based Strategy Roadmap (Phase 1 – Research & Foundation, Phase 2 – Content Development, Phase 3 – Growth & Distribution, Phase 4 – Performance Optimization) grounded in these actual numbers${analysisMode === 'individual' && focusedPlatform ? ` and tailored strictly to ${focusedPlatform}` : activePlatList.length >= 2 ? ` comparing ${activePlatList.join(', ')}` : ''}.`;
 
     const { data, meta } = await executeStructuredGeneration({
       selection,
@@ -1436,6 +1448,11 @@ app.post('/api/bloom/csv-prompt', async (req: Request, res: Response) => {
   const analysisMode = body.analysisMode === 'individual' ? 'individual' : 'cross';
   const focusedPlatform =
     typeof body.focusedPlatform === 'string' ? body.focusedPlatform.trim() : '';
+  const selectedPlatforms = Array.isArray(body.selectedPlatforms)
+    ? body.selectedPlatforms.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : focusedPlatform
+    ? [focusedPlatform]
+    : [];
   const brand =
     body.brand && typeof body.brand === 'object' && !Array.isArray(body.brand)
       ? (body.brand as IncomingBrand)
@@ -1463,7 +1480,7 @@ app.post('/api/bloom/csv-prompt', async (req: Request, res: Response) => {
   const scopeDirective = formatAnalysisScopeDirective(
     analysisMode,
     focusedPlatform,
-    focusedPlatform ? [focusedPlatform] : []
+    selectedPlatforms
   );
 
   const historyText = history
@@ -1475,26 +1492,30 @@ app.post('/api/bloom/csv-prompt', async (req: Request, res: Response) => {
     .join('\n\n');
 
   const compactCsvJson = JSON.stringify(csvContext).slice(0, 24000);
+  const selectedPlatsSummary =
+    selectedPlatforms.length > 0 ? selectedPlatforms.join(', ') : focusedPlatform || 'All selected dataset platforms';
 
   const promptText = `Answer the user's question about their uploaded CSV dataset inside BLOOM's "${workspaceSection}" workspace.
+SELECTED PLATFORMS SCOPE: ${selectedPlatsSummary}
 ${formatBrandContext(brand)}
 ${scopeDirective}
 ${historyText ? `\nRECENT CONVERSATION IN THIS CSV THREAD:\n${historyText}\n` : ''}
 USER QUESTION / INSTRUCTION:
 "${userPrompt.slice(0, 2000)}"
 
-UPLOADED CSV DATASET & VERIFIED METRICS CONTEXT:
+UPLOADED CSV DATASET & VERIFIED METRICS CONTEXT (includes selectedPlatforms, datasetToPlatformMapping, detectedColumns/availableHeaders, dateWindow, and actual values):
 ${compactCsvJson}
 
 INSTRUCTIONS & VISUAL OUTPUT RULES:
 1. Ground EVERY cited number, post title, platform, format, and date strictly in the uploaded CSV JSON above. NEVER fabricate numbers, missing columns, or fake timestamps.
-2. If the user asks about a metric whose column is listed in missingOptionalColumns (e.g. watch_time_minutes, ctr, post_time) or not present, explicitly explain in verifiedDataNote & answerMarkdown that those metrics are unavailable in the CSV, and clearly label any forward-looking projections or recommendations as estimates (set status: "estimate" on metric cards and isEstimate: true on forecast charts).
-3. Produce visual outputs whenever helpful for the user's question:
+2. PLATFORM ISOLATION & UNSELECTED PLATFORM RULE: Answer strictly using ONLY the selected platform(s) [${selectedPlatsSummary}] and their mapped datasets. If the user asks about a social media platform (for example Instagram, YouTube, YouTube Shorts, TikTok, LinkedIn, Facebook, X, Pinterest, Threads, or Snapchat) that is NOT in [${selectedPlatsSummary}], do NOT answer with unrelated data or invent metrics — clearly state that that platform is not currently selected in Analytics Lab and ask the user whether they would like to include it in their selection (mentioning if it exists in extraContext.uploadedButUnselectedPlatforms).
+3. METRIC COMPATIBILITY RULE: Do not equate different network exposure units directly (e.g., Instagram Reach vs YouTube Views vs LinkedIn Impressions). Label each platform's own metric accurately. If a metric is listed in missingOptionalColumns or absent from a platform's dataset, state explicitly in verifiedDataNote & answerMarkdown that it is unavailable. Clearly label any forecast or projection as an estimate (status: "estimate", isEstimate: true).
+4. Produce visual outputs whenever helpful for the user's question:
    - metrics: up to 6 key metric cards (status: "verified" for exact CSV numbers, "estimate" for projected KPIs).
    - charts: 1 to 3 interactive visual charts (type: "bar" for rankings/breakdowns, "line" for trends over time/forecasts, "comparison" for head-to-head metrics using value + secondaryValue). Populate numeric values strictly from the CSV (unless isEstimate: true for an explicitly labeled forecast).
-   - rankedTable: optional ranked data table (columns + rows) when comparing posts, formats, platforms, or competitors.
+   - rankedTable: optional ranked data table (columns + rows) when comparing posts, formats, or selected platforms.
    - timelineSteps: populate when the user asks for an action plan, schedule, growth roadmap, or next-7/14/30-day execution steps.
-   - recommendations: 2 to 6 concrete, brand-aligned next steps for ${brand?.name || 'the active brand'}${focusedPlatform ? ` on ${focusedPlatform}` : ''}.`;
+   - recommendations: 2 to 6 concrete, brand-aligned next steps tailored strictly to [${selectedPlatsSummary}].`;
 
   let clientClosed = false;
   res.on('close', () => {

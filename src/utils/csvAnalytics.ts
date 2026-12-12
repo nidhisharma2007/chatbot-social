@@ -1,11 +1,259 @@
 import {
+  ALL_PLATFORMS,
   AnalyticsColumnMapping,
   AnalyticsDatasetFile,
   AnalyticsRow,
   AnalyticsSummary,
   BreakdownMetric,
   DatasetColumnKey,
+  DatasetPlatformConfidence,
+  SocialPlatform,
 } from '../types/bloom';
+
+const PLATFORM_ALIAS_MAP: Record<string, SocialPlatform> = {
+  instagram: 'Instagram',
+  ig: 'Instagram',
+  insta: 'Instagram',
+  youtube: 'YouTube',
+  yt: 'YouTube',
+  'youtube long': 'YouTube',
+  'youtube longform': 'YouTube',
+  youtubeshorts: 'YouTube Shorts',
+  'youtube shorts': 'YouTube Shorts',
+  ytshorts: 'YouTube Shorts',
+  'yt shorts': 'YouTube Shorts',
+  tiktok: 'TikTok',
+  tt: 'TikTok',
+  'tik tok': 'TikTok',
+  linkedin: 'LinkedIn',
+  li: 'LinkedIn',
+  facebook: 'Facebook',
+  fb: 'Facebook',
+  x: 'X',
+  twitter: 'X',
+  'x twitter': 'X',
+  pinterest: 'Pinterest',
+  pin: 'Pinterest',
+  threads: 'Threads',
+  snapchat: 'Snapchat',
+  snap: 'Snapchat',
+};
+
+export function normalizeCanonicalPlatform(raw: string | undefined | null): SocialPlatform | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const exact = ALL_PLATFORMS.find((p) => p.toLowerCase() === trimmed.toLowerCase());
+  if (exact) return exact;
+  const slug = trimmed.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const compact = slug.replace(/\s+/g, '');
+  return PLATFORM_ALIAS_MAP[slug] || PLATFORM_ALIAS_MAP[compact] || null;
+}
+
+export function matchesAnalyticsPlatform(
+  rowPlatform: string | undefined | null,
+  targetPlatform: SocialPlatform
+): boolean {
+  const canonical = normalizeCanonicalPlatform(rowPlatform);
+  if (canonical) {
+    return canonical === targetPlatform;
+  }
+  return (rowPlatform || '').trim().toLowerCase() === targetPlatform.toLowerCase();
+}
+
+export function identifyPlatformFromCsvStructure(
+  headers: string[],
+  dataRows: string[][],
+  mapping: AnalyticsColumnMapping
+): {
+  suggestedPlatform: SocialPlatform | '';
+  detectedPlatforms: SocialPlatform[];
+  confidence: DatasetPlatformConfidence;
+  note: string;
+} {
+  // 1. Check explicit Platform column values across rows (never filename)
+  const platIdx = mapping.platform;
+  if (typeof platIdx === 'number' && platIdx >= 0) {
+    const found = new Set<SocialPlatform>();
+    for (const r of dataRows.slice(0, 200)) {
+      const cell = r[platIdx];
+      const canonical = normalizeCanonicalPlatform(cell);
+      if (canonical) found.add(canonical);
+    }
+    const list = Array.from(found);
+    if (list.length === 1) {
+      return {
+        suggestedPlatform: list[0],
+        detectedPlatforms: list,
+        confidence: 'verified_column',
+        note: `Identified ${list[0]} from CSV platform column values.`,
+      };
+    }
+    if (list.length > 1) {
+      return {
+        suggestedPlatform: '',
+        detectedPlatforms: list,
+        confidence: 'verified_column',
+        note: `Multi-platform CSV column detected (${list.join(', ')}).`,
+      };
+    }
+  }
+
+  // 2. Inspect actual CSV header structure & metric signatures (never filename)
+  const normHeaders = headers.map((h) => h.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim());
+  const headerBlob = normHeaders.join(' | ');
+  const hasAny = (patterns: string[]) =>
+    patterns.some((pat) => normHeaders.some((h) => h.includes(pat)) || headerBlob.includes(pat));
+
+  // Score structural signatures per platform
+  const scores: Partial<Record<SocialPlatform, number>> = {};
+  const addScore = (p: SocialPlatform, pts: number) => {
+    scores[p] = (scores[p] || 0) + pts;
+  };
+
+  if (
+    hasAny([
+      'watch time',
+      'average view duration',
+      'avg view duration',
+      'impressions click through',
+      'ctr',
+      'subscribers',
+      'video publish time',
+      'returning viewers',
+    ])
+  ) {
+    // Check if data rows look like Shorts (vertical / short duration / shorts mentions in format/title)
+    const fmtIdx = mapping.format;
+    const sampleFormats =
+      typeof fmtIdx === 'number'
+        ? dataRows.slice(0, 30).map((r) => (r[fmtIdx] || '').toLowerCase())
+        : [];
+    const allShorts =
+      sampleFormats.length > 0 &&
+      sampleFormats.every((f) => f.includes('short') || f === 'shorts');
+    if (allShorts) {
+      addScore('YouTube Shorts', 4);
+    } else {
+      addScore('YouTube', 4);
+    }
+  }
+
+  if (
+    hasAny([
+      'accounts reached',
+      'accounts engaged',
+      'reels plays',
+      'profile visits',
+      'saves',
+      'follows',
+      'reach',
+    ]) &&
+    !hasAny(['watch time', 'retweets', 'reposts', 'pin clicks', 'outbound clicks'])
+  ) {
+    if (hasAny(['accounts reached', 'accounts engaged', 'reels plays'])) {
+      addScore('Instagram', 4);
+    }
+  }
+
+  if (
+    hasAny([
+      'total play time',
+      'watched full video',
+      'average watch time',
+      'add to favorites',
+      'new followers',
+      'video views',
+      'profile views',
+    ]) &&
+    !hasAny(['subscribers', 'click through rate', 'impressions click through'])
+  ) {
+    if (hasAny(['watched full video', 'total play time', 'add to favorites'])) {
+      addScore('TikTok', 4);
+    }
+  }
+
+  if (
+    hasAny(['tweet', 'retweets', 'detail expands', 'url clicks', 'user profile clicks', 'engagements'])
+  ) {
+    addScore('X', 4);
+  }
+
+  if (
+    hasAny([
+      'post link',
+      'click through rate',
+      'engagement rate',
+      'reposts',
+      'reactions',
+      'clicks',
+      'follows',
+    ]) &&
+    hasAny(['impressions']) &&
+    hasAny(['reactions', 'reposts', 'post link', 'click through rate'])
+  ) {
+    addScore('LinkedIn', 4);
+  }
+
+  if (hasAny(['outbound clicks', 'pin clicks', 'pin title', 'board', 'pin id'])) {
+    addScore('Pinterest', 4);
+  }
+
+  if (hasAny(['spotlight', 'story views', 'snap'])) {
+    addScore('Snapchat', 4);
+  }
+
+  if (hasAny(['threads', 'quote posts'])) {
+    addScore('Threads', 3);
+  }
+
+  if (hasAny(['page reach', 'post reach', '3 second video views', 'reactions'])) {
+    addScore('Facebook', 3);
+  }
+
+  // Also check explicit format values inside rows if format column exists (e.g. "Pin", "Tweet", "Short", "Reel", "Carousel")
+  const fmtIdx = mapping.format;
+  if (typeof fmtIdx === 'number' && fmtIdx >= 0) {
+    const fmts = dataRows
+      .slice(0, 50)
+      .map((r) => (r[fmtIdx] || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (fmts.length > 0) {
+      if (fmts.every((f) => f.includes('youtube short') || f === 'short' || f === 'shorts')) {
+        addScore('YouTube Shorts', 3);
+      } else if (fmts.some((f) => f.includes('tweet') || f.includes('x thread'))) {
+        addScore('X', 2);
+      } else if (fmts.some((f) => f.includes('pin'))) {
+        addScore('Pinterest', 2);
+      } else if (fmts.every((f) => f === 'reel' || f === 'carousel' || f === 'stories' || f === 'story')) {
+        addScore('Instagram', 2);
+      } else if (fmts.some((f) => f.includes('document') || f.includes('article'))) {
+        addScore('LinkedIn', 2);
+      }
+    }
+  }
+
+  const ranked = (Object.entries(scores) as [SocialPlatform, number][])
+    .filter(([, score]) => score >= 3)
+    .sort((a, b) => b[1] - a[1]);
+
+  if (ranked.length === 1 || (ranked.length > 1 && ranked[0][1] > ranked[1][1])) {
+    const top = ranked[0][0];
+    return {
+      suggestedPlatform: top,
+      detectedPlatforms: [top],
+      confidence: 'inferred_structure',
+      note: `Suggested ${top} from CSV metric columns and content structure.`,
+    };
+  }
+
+  return {
+    suggestedPlatform: '',
+    detectedPlatforms: [],
+    confidence: 'unidentified',
+    note: 'Platform not identified — Select Platform',
+  };
+}
 
 export const DATASET_COLUMN_LABELS: Record<DatasetColumnKey, { label: string; requiredHint?: boolean }> = {
   date: { label: 'Date / Published At', requiredHint: true },
@@ -202,6 +450,10 @@ export interface CsvHeaderInspection {
   suggestedMapping: AnalyticsColumnMapping;
   missingKeyColumns: DatasetColumnKey[];
   needsManualMapping: boolean;
+  suggestedPlatform: SocialPlatform | '';
+  detectedPlatforms: SocialPlatform[];
+  platformConfidence: DatasetPlatformConfidence;
+  platformIdentificationNote: string;
 }
 
 export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
@@ -260,6 +512,12 @@ export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
       (suggestedMapping.reach === null || suggestedMapping.reach === undefined) &&
       (suggestedMapping.impressions === null || suggestedMapping.impressions === undefined));
 
+  const platformDetection = identifyPlatformFromCsvStructure(
+    headers,
+    parsed.slice(1),
+    suggestedMapping
+  );
+
   return {
     headers,
     previewRows: parsed.slice(1, 5),
@@ -267,6 +525,10 @@ export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
     suggestedMapping,
     missingKeyColumns,
     needsManualMapping,
+    suggestedPlatform: platformDetection.suggestedPlatform,
+    detectedPlatforms: platformDetection.detectedPlatforms,
+    platformConfidence: platformDetection.confidence,
+    platformIdentificationNote: platformDetection.note,
   };
 }
 
@@ -392,11 +654,14 @@ function buildRowFromColumns(
 
   const rawDate = getCol('date') || '';
   const normalizedDate = rawDate ? normalizeDateIso(rawDate) : `Row ${index + 1}`;
-  const fallbackPlat = opts?.defaultPlatform?.trim() || 'General';
+  const rawCellPlatform = getCol('platform')?.trim() || '';
+  const canonicalCell = normalizeCanonicalPlatform(rawCellPlatform);
+  const canonicalDefault = normalizeCanonicalPlatform(opts?.defaultPlatform);
+  const resolvedPlatform = canonicalCell || rawCellPlatform || canonicalDefault || opts?.defaultPlatform?.trim() || 'Unassigned';
 
   return {
     date: normalizedDate,
-    platform: getCol('platform')?.trim() || fallbackPlat,
+    platform: resolvedPlatform,
     format: getCol('format')?.trim() || 'Post',
     title: getCol('title')?.trim() || `Post #${index + 1}`,
     views,
@@ -425,7 +690,12 @@ function finalizeParsedMetadata(
   rows: AnalyticsRow[],
   sizeBytes = 0,
   fileId?: string,
-  fileName?: string
+  fileName?: string,
+  platformMeta?: {
+    assignedPlatform?: SocialPlatform | '';
+    platformConfidence?: DatasetPlatformConfidence;
+    platformIdentificationNote?: string;
+  }
 ): {
   rows: AnalyticsRow[];
   summary: AnalyticsSummary;
@@ -445,6 +715,17 @@ function finalizeParsedMetadata(
     presentMetrics[key] = typeof idx === 'number' && idx >= 0 && idx < headers.length;
   });
 
+  const platforms = Array.from(
+    new Set(rows.map((r) => r.platform).filter((p) => Boolean(p) && p !== 'Unassigned'))
+  );
+
+  const assignedPlat =
+    platformMeta?.assignedPlatform !== undefined
+      ? platformMeta.assignedPlatform
+      : platforms.length === 1
+      ? normalizeCanonicalPlatform(platforms[0]) || ''
+      : '';
+
   const warnings: string[] = [];
   if (!presentMetrics.views && !presentMetrics.reach && !presentMetrics.impressions) {
     warnings.push('No Views, Reach, or Impressions column mapped — engagement rates cannot be calculated reliably.');
@@ -455,8 +736,8 @@ function finalizeParsedMetadata(
   if (!presentMetrics.date) {
     warnings.push('No Date column detected — chronological filtering and trend windows may be limited.');
   }
-  if (!presentMetrics.platform) {
-    warnings.push('No Platform column detected — rows defaulted to General (use Map Columns to adjust).');
+  if (!assignedPlat && platforms.length === 0) {
+    warnings.push('Platform not identified — Select Platform');
   }
 
   const validDates = rows
@@ -469,7 +750,6 @@ function finalizeParsedMetadata(
       ? { earliest: validDates[0].date, latest: validDates[validDates.length - 1].date }
       : null;
 
-  const platforms = Array.from(new Set(rows.map((r) => r.platform).filter(Boolean)));
   const { summary, platformBreakdown, formatBreakdown } = summarizeAnalyticsRows(rows);
 
   const resolvedFileId = fileId || `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -483,7 +763,18 @@ function finalizeParsedMetadata(
     rowCount: rows.length,
     duplicatesRemoved: 0,
     dateWindow,
-    platforms,
+    platforms: assignedPlat ? [assignedPlat] : platforms,
+    assignedPlatform: assignedPlat,
+    platformConfidence:
+      platformMeta?.platformConfidence ||
+      (assignedPlat ? 'verified_column' : platforms.length > 1 ? 'verified_column' : 'unidentified'),
+    platformIdentificationNote:
+      platformMeta?.platformIdentificationNote ||
+      (assignedPlat
+        ? `Assigned to ${assignedPlat}`
+        : platforms.length > 1
+        ? `Multi-platform dataset (${platforms.join(', ')})`
+        : 'Platform not identified — Select Platform'),
     headers,
     columnMapping: mapping,
     presentMetrics,
@@ -500,7 +791,7 @@ function finalizeParsedMetadata(
     presentMetrics,
     warnings,
     dateWindow,
-    platforms,
+    platforms: fileMeta.platforms,
     fileMeta,
   };
 }
@@ -513,6 +804,9 @@ export function parseAnalyticsCsvWithMapping(
     fileName?: string;
     sizeBytes?: number;
     defaultPlatform?: string;
+    assignedPlatform?: SocialPlatform | '';
+    platformConfidence?: DatasetPlatformConfidence;
+    platformIdentificationNote?: string;
   }
 ) {
   const parsed = parseCsvLines(csvText);
@@ -525,6 +819,14 @@ export function parseAnalyticsCsvWithMapping(
     ? { ...inspection.suggestedMapping, ...opts.mapping }
     : inspection.suggestedMapping;
 
+  const resolvedAssigned =
+    opts?.assignedPlatform !== undefined
+      ? opts.assignedPlatform
+      : opts?.defaultPlatform
+      ? normalizeCanonicalPlatform(opts.defaultPlatform) || ''
+      : inspection.suggestedPlatform;
+  const resolvedDefault = resolvedAssigned || opts?.defaultPlatform || '';
+
   const presentMetrics: Record<string, boolean> = {};
   (Object.keys(DATASET_COLUMN_LABELS) as DatasetColumnKey[]).forEach((key) => {
     const idx = mapping[key];
@@ -533,7 +835,12 @@ export function parseAnalyticsCsvWithMapping(
 
   const rows = parsed
     .slice(1)
-    .map((cols, index) => buildRowFromColumns(cols, index, mapping, presentMetrics, opts));
+    .map((cols, index) =>
+      buildRowFromColumns(cols, index, mapping, presentMetrics, {
+        ...opts,
+        defaultPlatform: resolvedDefault,
+      })
+    );
 
   if (rows.length === 0) {
     throw new Error('No valid rows found in CSV.');
@@ -545,7 +852,15 @@ export function parseAnalyticsCsvWithMapping(
     rows,
     opts?.sizeBytes ?? csvText.length,
     opts?.fileId,
-    opts?.fileName
+    opts?.fileName,
+    {
+      assignedPlatform: resolvedAssigned,
+      platformConfidence:
+        opts?.platformConfidence ||
+        (resolvedAssigned ? inspection.platformConfidence : 'unidentified'),
+      platformIdentificationNote:
+        opts?.platformIdentificationNote || inspection.platformIdentificationNote,
+    }
   );
 }
 
@@ -557,6 +872,9 @@ export async function parseAnalyticsCsvAsync(
     fileName?: string;
     sizeBytes?: number;
     defaultPlatform?: string;
+    assignedPlatform?: SocialPlatform | '';
+    platformConfidence?: DatasetPlatformConfidence;
+    platformIdentificationNote?: string;
     chunkSize?: number;
   }
 ) {
@@ -569,6 +887,14 @@ export async function parseAnalyticsCsvAsync(
   const mapping: AnalyticsColumnMapping = opts?.mapping
     ? { ...inspection.suggestedMapping, ...opts.mapping }
     : inspection.suggestedMapping;
+
+  const resolvedAssigned =
+    opts?.assignedPlatform !== undefined
+      ? opts.assignedPlatform
+      : opts?.defaultPlatform
+      ? normalizeCanonicalPlatform(opts.defaultPlatform) || ''
+      : inspection.suggestedPlatform;
+  const resolvedDefault = resolvedAssigned || opts?.defaultPlatform || '';
 
   const presentMetrics: Record<string, boolean> = {};
   (Object.keys(DATASET_COLUMN_LABELS) as DatasetColumnKey[]).forEach((key) => {
@@ -583,7 +909,12 @@ export async function parseAnalyticsCsvAsync(
   for (let start = 0; start < dataRows.length; start += chunkSize) {
     const end = Math.min(dataRows.length, start + chunkSize);
     for (let i = start; i < end; i++) {
-      rows.push(buildRowFromColumns(dataRows[i], i, mapping, presentMetrics, opts));
+      rows.push(
+        buildRowFromColumns(dataRows[i], i, mapping, presentMetrics, {
+          ...opts,
+          defaultPlatform: resolvedDefault,
+        })
+      );
     }
     if (end < dataRows.length) {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -600,7 +931,15 @@ export async function parseAnalyticsCsvAsync(
     rows,
     opts?.sizeBytes ?? csvText.length,
     opts?.fileId,
-    opts?.fileName
+    opts?.fileName,
+    {
+      assignedPlatform: resolvedAssigned,
+      platformConfidence:
+        opts?.platformConfidence ||
+        (resolvedAssigned ? inspection.platformConfidence : 'unidentified'),
+      platformIdentificationNote:
+        opts?.platformIdentificationNote || inspection.platformIdentificationNote,
+    }
   );
 }
 
@@ -829,7 +1168,7 @@ export function buildCsvPromptContext(
   const coreMetrics: { key: DatasetColumnKey; label: string; rowCheck: (r: AnalyticsRow) => boolean }[] = [
     { key: 'date', label: 'date', rowCheck: (r) => Boolean(r.date && !r.date.startsWith('Row ')) },
     { key: 'postTime', label: 'post_time', rowCheck: (r) => Boolean(r.postTime) },
-    { key: 'platform', label: 'platform', rowCheck: (r) => Boolean(r.platform && r.platform !== 'General') },
+    { key: 'platform', label: 'platform', rowCheck: (r) => Boolean(r.platform && r.platform !== 'General' && r.platform !== 'Unassigned') },
     { key: 'format', label: 'format', rowCheck: (r) => Boolean(r.format && r.format !== 'Post') },
     { key: 'title', label: 'title', rowCheck: (r) => Boolean(r.title && !r.title.startsWith('Post #')) },
     { key: 'views', label: 'views', rowCheck: (r) => r.views > 0 },
@@ -901,5 +1240,404 @@ export function buildCsvPromptContext(
     representativeRows,
     ...(periodComparison ? { periodComparison } : {}),
     ...(opts.extraContext ? { extraContext: opts.extraContext } : {}),
+  };
+}
+
+export interface DatasetMetricAvailability {
+  hasViews: boolean;
+  hasImpressions: boolean;
+  hasReach: boolean;
+  hasLikes: boolean;
+  hasComments: boolean;
+  hasShares: boolean;
+  hasSaves: boolean;
+  hasClicks: boolean;
+  hasFollowerGain: boolean;
+  hasWatchTime: boolean;
+  hasAvgViewDuration: boolean;
+  hasCtr: boolean;
+  hasFormat: boolean;
+  hasDates: boolean;
+  engagementCalculable: boolean;
+}
+
+export interface SinglePlatformDatasetStats {
+  platform: SocialPlatform;
+  rows: AnalyticsRow[];
+  totalPosts: number;
+  totalViews: number;
+  totalReach: number;
+  totalImpressions: number;
+  totalLikes: number;
+  totalComments: number;
+  totalShares: number;
+  totalSaves: number;
+  totalInteractions: number;
+  totalClicks: number;
+  totalFollowerGain: number;
+  avgEngagementRate: number;
+  avgInteractionsPerPost: number;
+  totalWatchTimeMinutes: number;
+  avgViewDurationSec: number;
+  avgCtr: number;
+  primaryExposureLabel: 'Views' | 'Reach' | 'Impressions' | 'None';
+  primaryExposureValue: number;
+  availability: DatasetMetricAvailability;
+  unavailableMetrics: string[];
+  formatBreakdown: BreakdownMetric[];
+  topPosts: AnalyticsRow[];
+  dateWindow: { earliest: string; latest: string } | null;
+}
+
+export function computeSinglePlatformDatasetStats(
+  allRows: AnalyticsRow[],
+  platform: SocialPlatform,
+  files: AnalyticsDatasetFile[] = []
+): SinglePlatformDatasetStats {
+  const safeRows = Array.isArray(allRows) ? allRows : [];
+  const rows = safeRows.filter((r) => matchesAnalyticsPlatform(r.platform, platform));
+  const matchingFiles = files.filter(
+    (f) =>
+      f.assignedPlatform === platform ||
+      (Array.isArray(f.platforms) && f.platforms.some((p) => matchesAnalyticsPlatform(p, platform)))
+  );
+
+  const checkMetricPresent = (
+    key: DatasetColumnKey,
+    fallbackCheck: () => boolean
+  ): boolean => {
+    const fileWithPresence = matchingFiles.some((f) => Boolean(f.presentMetrics?.[key]));
+    if (fileWithPresence) return true;
+    const rowsWithMeta = rows.filter((r) => r.presentMetrics);
+    if (rowsWithMeta.length > 0) {
+      return rowsWithMeta.some((r) => Boolean(r.presentMetrics?.[key]));
+    }
+    return fallbackCheck();
+  };
+
+  const hasViews = checkMetricPresent('views', () => rows.some((r) => r.views > 0));
+  const hasImpressions = checkMetricPresent('impressions', () =>
+    rows.some((r) => typeof r.impressions === 'number' && r.impressions > 0)
+  );
+  const hasReach = checkMetricPresent('reach', () =>
+    rows.some((r) => r.reach > 0 && r.presentMetrics?.reach !== false)
+  );
+  const hasLikes = checkMetricPresent('likes', () => rows.some((r) => r.likes > 0));
+  const hasComments = checkMetricPresent('comments', () => rows.some((r) => r.comments > 0));
+  const hasShares = checkMetricPresent('shares', () => rows.some((r) => r.shares > 0));
+  const hasSaves = checkMetricPresent('saves', () => rows.some((r) => r.saves > 0));
+  const hasClicks = checkMetricPresent('clicks', () => rows.some((r) => r.clicks > 0));
+  const hasFollowerGain = checkMetricPresent('followerGain', () =>
+    rows.some((r) => r.followerGain > 0)
+  );
+  const hasWatchTime = checkMetricPresent('watchTimeMinutes', () =>
+    rows.some((r) => typeof r.watchTimeMinutes === 'number' && r.watchTimeMinutes > 0)
+  );
+  const hasAvgViewDuration = checkMetricPresent('avgViewDurationSec', () =>
+    rows.some((r) => typeof r.avgViewDurationSec === 'number' && r.avgViewDurationSec > 0)
+  );
+  const hasCtr = checkMetricPresent('ctr', () =>
+    rows.some((r) => typeof r.ctr === 'number' && r.ctr > 0)
+  );
+  const hasFormat =
+    checkMetricPresent('format', () => rows.some((r) => r.format && r.format !== 'Post')) ||
+    rows.some((r) => r.format && r.format !== 'Post');
+
+  const validDates = rows
+    .map((r) => ({ d: r.date, ts: Date.parse(r.date) }))
+    .filter((x) => Number.isFinite(x.ts) && /^\d{4}-\d{2}-\d{2}$/.test(x.d))
+    .sort((a, b) => a.ts - b.ts);
+  const hasDates = validDates.length >= 2;
+  const dateWindow =
+    validDates.length > 0
+      ? { earliest: validDates[0].d, latest: validDates[validDates.length - 1].d }
+      : null;
+
+  const totalPosts = rows.length;
+  const totalViews = hasViews ? rows.reduce((s, r) => s + r.views, 0) : 0;
+  const totalReach = hasReach ? rows.reduce((s, r) => s + r.reach, 0) : 0;
+  const totalImpressions = hasImpressions
+    ? rows.reduce((s, r) => s + (r.impressions || 0), 0)
+    : 0;
+  const totalLikes = hasLikes ? rows.reduce((s, r) => s + r.likes, 0) : 0;
+  const totalComments = hasComments ? rows.reduce((s, r) => s + r.comments, 0) : 0;
+  const totalShares = hasShares ? rows.reduce((s, r) => s + r.shares, 0) : 0;
+  const totalSaves = hasSaves ? rows.reduce((s, r) => s + r.saves, 0) : 0;
+  const totalClicks = hasClicks ? rows.reduce((s, r) => s + r.clicks, 0) : 0;
+  const totalFollowerGain = hasFollowerGain ? rows.reduce((s, r) => s + r.followerGain, 0) : 0;
+
+  const totalInteractions = totalLikes + totalComments + totalShares + totalSaves;
+  const hasAnyExposure = hasViews || hasReach || hasImpressions;
+  const hasAnyInteraction = hasLikes || hasComments || hasShares || hasSaves;
+  const engagementCalculable = hasAnyExposure && hasAnyInteraction && totalPosts > 0;
+
+  const avgEngagementRate = engagementCalculable
+    ? Number((rows.reduce((s, r) => s + r.engagementRate, 0) / totalPosts).toFixed(2))
+    : 0;
+  const avgInteractionsPerPost =
+    totalPosts > 0 ? Math.round(totalInteractions / totalPosts) : 0;
+
+  const wtRows = rows.filter((r) => typeof r.watchTimeMinutes === 'number' && r.watchTimeMinutes > 0);
+  const totalWatchTimeMinutes = wtRows.reduce((s, r) => s + (r.watchTimeMinutes || 0), 0);
+  const avdRows = rows.filter((r) => typeof r.avgViewDurationSec === 'number' && r.avgViewDurationSec > 0);
+  const avgViewDurationSec =
+    avdRows.length > 0
+      ? Math.round(avdRows.reduce((s, r) => s + (r.avgViewDurationSec || 0), 0) / avdRows.length)
+      : 0;
+  const ctrRows = rows.filter((r) => typeof r.ctr === 'number' && r.ctr > 0);
+  const avgCtr =
+    ctrRows.length > 0
+      ? Number((ctrRows.reduce((s, r) => s + (r.ctr || 0), 0) / ctrRows.length).toFixed(2))
+      : 0;
+
+  let primaryExposureLabel: 'Views' | 'Reach' | 'Impressions' | 'None' = 'None';
+  let primaryExposureValue = 0;
+  if (
+    (platform === 'LinkedIn' || platform === 'Pinterest' || platform === 'X') &&
+    hasImpressions
+  ) {
+    primaryExposureLabel = 'Impressions';
+    primaryExposureValue = totalImpressions;
+  } else if ((platform === 'Instagram' || platform === 'Facebook') && hasReach) {
+    primaryExposureLabel = 'Reach';
+    primaryExposureValue = totalReach;
+  } else if (hasViews) {
+    primaryExposureLabel = 'Views';
+    primaryExposureValue = totalViews;
+  } else if (hasReach) {
+    primaryExposureLabel = 'Reach';
+    primaryExposureValue = totalReach;
+  } else if (hasImpressions) {
+    primaryExposureLabel = 'Impressions';
+    primaryExposureValue = totalImpressions;
+  }
+
+  const unavailableMetrics: string[] = [];
+  if (!hasImpressions) unavailableMetrics.push('Impressions');
+  if (!hasReach) unavailableMetrics.push('Reach');
+  if (!hasViews) unavailableMetrics.push('Views');
+  if (!hasSaves) unavailableMetrics.push('Saves');
+  if (!hasShares) unavailableMetrics.push('Shares');
+  if (!hasClicks) unavailableMetrics.push('Link Clicks');
+  if (!hasFollowerGain) unavailableMetrics.push('Follower Growth');
+
+  const { formatBreakdown } = summarizeAnalyticsRows(rows);
+  const topPosts = [...rows]
+    .sort((a, b) =>
+      engagementCalculable
+        ? b.engagementRate - a.engagementRate
+        : b.likes + b.comments + b.shares + b.saves - (a.likes + a.comments + a.shares + a.saves)
+    )
+    .slice(0, 8);
+
+  return {
+    platform,
+    rows,
+    totalPosts,
+    totalViews,
+    totalReach,
+    totalImpressions,
+    totalLikes,
+    totalComments,
+    totalShares,
+    totalSaves,
+    totalInteractions,
+    totalClicks,
+    totalFollowerGain,
+    avgEngagementRate,
+    avgInteractionsPerPost,
+    totalWatchTimeMinutes,
+    avgViewDurationSec,
+    avgCtr,
+    primaryExposureLabel,
+    primaryExposureValue,
+    availability: {
+      hasViews,
+      hasImpressions,
+      hasReach,
+      hasLikes,
+      hasComments,
+      hasShares,
+      hasSaves,
+      hasClicks,
+      hasFollowerGain,
+      hasWatchTime,
+      hasAvgViewDuration,
+      hasCtr,
+      hasFormat,
+      hasDates,
+      engagementCalculable,
+    },
+    unavailableMetrics,
+    formatBreakdown,
+    topPosts,
+    dateWindow,
+  };
+}
+
+export interface CrossPlatformDatasetComparison {
+  platforms: SocialPlatform[];
+  perPlatform: SinglePlatformDatasetStats[];
+  bestByMetric: {
+    label: string;
+    platform: SocialPlatform;
+    valueDisplay: string;
+    compatiblePlatformsCount: number;
+  }[];
+  metricCompatibilityNotices: string[];
+  hasFollowerGrowthComparison: boolean;
+  timelineDates: string[];
+  timelineSeries: Record<
+    string,
+    { date: string; engagementRate: number; interactions: number; posts: number; followerGain: number }[]
+  >;
+}
+
+export function computeCrossPlatformDatasetComparison(
+  allRows: AnalyticsRow[],
+  selectedPlatforms: SocialPlatform[],
+  files: AnalyticsDatasetFile[] = []
+): CrossPlatformDatasetComparison {
+  const platforms = Array.from(new Set(selectedPlatforms));
+  const perPlatform = platforms.map((p) => computeSinglePlatformDatasetStats(allRows, p, files));
+  const activeWithData = perPlatform.filter((p) => p.totalPosts > 0);
+
+  const bestByMetric: CrossPlatformDatasetComparison['bestByMetric'] = [];
+
+  const engComparable = activeWithData.filter((p) => p.availability.engagementCalculable);
+  if (engComparable.length >= 2) {
+    const winner = [...engComparable].sort((a, b) => b.avgEngagementRate - a.avgEngagementRate)[0];
+    bestByMetric.push({
+      label: 'Highest Engagement Rate',
+      platform: winner.platform,
+      valueDisplay: `${winner.avgEngagementRate}% avg ER`,
+      compatiblePlatformsCount: engComparable.length,
+    });
+  }
+
+  const interComparable = activeWithData.filter(
+    (p) => p.availability.hasLikes || p.availability.hasComments || p.availability.hasShares || p.availability.hasSaves
+  );
+  if (interComparable.length >= 2) {
+    const winnerTotal = [...interComparable].sort((a, b) => b.totalInteractions - a.totalInteractions)[0];
+    bestByMetric.push({
+      label: 'Most Total Interactions',
+      platform: winnerTotal.platform,
+      valueDisplay: `${winnerTotal.totalInteractions.toLocaleString()} interactions`,
+      compatiblePlatformsCount: interComparable.length,
+    });
+    const winnerAvg = [...interComparable].sort((a, b) => b.avgInteractionsPerPost - a.avgInteractionsPerPost)[0];
+    bestByMetric.push({
+      label: 'Avg Interactions / Post',
+      platform: winnerAvg.platform,
+      valueDisplay: `${winnerAvg.avgInteractionsPerPost.toLocaleString()} / post`,
+      compatiblePlatformsCount: interComparable.length,
+    });
+  }
+
+  const savesComparable = activeWithData.filter((p) => p.availability.hasSaves);
+  if (savesComparable.length >= 2) {
+    const winner = [...savesComparable].sort((a, b) => b.totalSaves - a.totalSaves)[0];
+    bestByMetric.push({
+      label: 'Most Saves / Bookmarks',
+      platform: winner.platform,
+      valueDisplay: `${winner.totalSaves.toLocaleString()} saves`,
+      compatiblePlatformsCount: savesComparable.length,
+    });
+  }
+
+  const sharesComparable = activeWithData.filter((p) => p.availability.hasShares);
+  if (sharesComparable.length >= 2) {
+    const winner = [...sharesComparable].sort((a, b) => b.totalShares - a.totalShares)[0];
+    bestByMetric.push({
+      label: 'Most Shares / Reposts',
+      platform: winner.platform,
+      valueDisplay: `${winner.totalShares.toLocaleString()} shares`,
+      compatiblePlatformsCount: sharesComparable.length,
+    });
+  }
+
+  const growthComparable = activeWithData.filter((p) => p.availability.hasFollowerGain);
+  if (growthComparable.length >= 2) {
+    const winner = [...growthComparable].sort((a, b) => b.totalFollowerGain - a.totalFollowerGain)[0];
+    bestByMetric.push({
+      label: 'Fastest Follower Growth',
+      platform: winner.platform,
+      valueDisplay: `+${winner.totalFollowerGain.toLocaleString()} followers`,
+      compatiblePlatformsCount: growthComparable.length,
+    });
+  }
+
+  const metricCompatibilityNotices: string[] = [];
+  const exposureLabels = new Set(
+    activeWithData.map((p) => `${p.platform}: ${p.primaryExposureLabel}`).filter((s) => !s.endsWith('None'))
+  );
+  if (exposureLabels.size > 0) {
+    const typesUsed = new Set(
+      activeWithData.map((p) => p.primaryExposureLabel).filter((l) => l !== 'None')
+    );
+    if (typesUsed.size > 1) {
+      metricCompatibilityNotices.push(
+        `Exposure definitions differ across selected CSVs (${Array.from(exposureLabels).join(' · ')}) — exposure figures are kept labeled per platform instead of summed or equated 1:1.`
+      );
+    }
+  }
+  const missingGrowth = activeWithData.filter((p) => !p.availability.hasFollowerGain).map((p) => p.platform);
+  if (missingGrowth.length > 0 && growthComparable.length > 0) {
+    metricCompatibilityNotices.push(
+      `Follower growth is missing in ${missingGrowth.join(', ')} CSV data, so audience growth only compares platforms with follower columns.`
+    );
+  }
+  const missingSaves = activeWithData.filter((p) => !p.availability.hasSaves).map((p) => p.platform);
+  if (missingSaves.length > 0 && savesComparable.length > 0) {
+    metricCompatibilityNotices.push(
+      `Saves are not reported in the uploaded ${missingSaves.join(', ')} CSV(s).`
+    );
+  }
+
+  // Chronological platform-wise trend lines
+  const allDateKeys = new Set<string>();
+  for (const stat of activeWithData) {
+    for (const r of stat.rows) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(r.date)) {
+        allDateKeys.add(r.date);
+      }
+    }
+  }
+  const timelineDates = Array.from(allDateKeys).sort((a, b) => a.localeCompare(b)).slice(-18);
+  const timelineSeries: CrossPlatformDatasetComparison['timelineSeries'] = {};
+
+  for (const stat of activeWithData) {
+    const byDate = new Map<string, AnalyticsRow[]>();
+    for (const r of stat.rows) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(r.date)) continue;
+      const arr = byDate.get(r.date) || [];
+      arr.push(r);
+      byDate.set(r.date, arr);
+    }
+    timelineSeries[stat.platform] = timelineDates
+      .filter((d) => byDate.has(d))
+      .map((date) => {
+        const dayRows = byDate.get(date)!;
+        const avgEr = Number(
+          (dayRows.reduce((s, x) => s + x.engagementRate, 0) / dayRows.length).toFixed(2)
+        );
+        const interactions = dayRows.reduce(
+          (s, x) => s + x.likes + x.comments + x.shares + x.saves,
+          0
+        );
+        const followerGain = dayRows.reduce((s, x) => s + x.followerGain, 0);
+        return { date, engagementRate: avgEr, interactions, posts: dayRows.length, followerGain };
+      });
+  }
+
+  return {
+    platforms,
+    perPlatform,
+    bestByMetric,
+    metricCompatibilityNotices,
+    hasFollowerGrowthComparison: growthComparable.length >= 2,
+    timelineDates,
+    timelineSeries,
   };
 }

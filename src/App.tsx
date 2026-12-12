@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AiSelectionConfig,
   AnalysisMode,
+  AnalyticsLabWorkspaceState,
   AnalyticsReport,
   BrandProfile,
   CalendarPlan,
@@ -23,6 +24,7 @@ import {
   loadActiveBrandId,
   loadActiveSessionId,
   loadAiConfig,
+  loadAllAnalyticsLabPrefs,
   loadAnalyticsReports,
   loadBrands,
   loadBrandScopes,
@@ -36,6 +38,7 @@ import {
   saveActiveBrandId,
   saveActiveSessionId,
   saveAiConfig,
+  saveAllAnalyticsLabPrefs,
   saveAnalyticsReports,
   saveBrands,
   saveBrandScopes,
@@ -112,6 +115,9 @@ export default function App() {
   const [brandScopes, setBrandScopes] = useState<Record<string, StoredAnalysisScope>>(() =>
     loadBrandScopes(initialScopeId)
   );
+  const [analyticsLabPrefs, setAnalyticsLabPrefs] = useState<
+    Record<string, AnalyticsLabWorkspaceState>
+  >(() => loadAllAnalyticsLabPrefs());
 
   const [aiConfig, setAiConfig] = useState<AiSelectionConfig>(() => loadAiConfig());
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
@@ -214,6 +220,10 @@ export default function App() {
   useEffect(() => {
     saveBrandScopes(brandScopes);
   }, [brandScopes]);
+
+  useEffect(() => {
+    saveAllAnalyticsLabPrefs(analyticsLabPrefs);
+  }, [analyticsLabPrefs]);
 
   // Active brand is strictly optional (null when working without a brand)
   const activeBrand = useMemo(
@@ -522,6 +532,11 @@ export default function App() {
       delete next[id];
       return next;
     });
+    setAnalyticsLabPrefs((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     if (remaining.length === 0) {
       switchBrandContext('');
     } else if (activeBrandId === id) {
@@ -750,6 +765,13 @@ export default function App() {
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
                       reports={scopedReports}
+                      labState={analyticsLabPrefs[effectiveScopeId]}
+                      onUpdateLabState={(next) =>
+                        setAnalyticsLabPrefs((prev) => ({
+                          ...prev,
+                          [effectiveScopeId]: next,
+                        }))
+                      }
                       onAddReport={(rep) =>
                         setAnalyticsReports((prev) => [{ ...rep, brandId: effectiveScopeId }, ...prev])
                       }

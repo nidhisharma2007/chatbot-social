@@ -366,6 +366,12 @@ export type DatasetColumnKey =
 
 export type AnalyticsColumnMapping = Partial<Record<DatasetColumnKey, number | null>>;
 
+export type DatasetPlatformConfidence =
+  | 'verified_column'
+  | 'inferred_structure'
+  | 'manual'
+  | 'unidentified';
+
 export interface AnalyticsDatasetFile {
   id: string;
   fileName: string;
@@ -375,10 +381,21 @@ export interface AnalyticsDatasetFile {
   duplicatesRemoved: number;
   dateWindow: { earliest: string; latest: string } | null;
   platforms: string[];
+  assignedPlatform?: SocialPlatform | '';
+  platformConfidence?: DatasetPlatformConfidence;
+  platformIdentificationNote?: string;
   headers: string[];
   columnMapping: AnalyticsColumnMapping;
   presentMetrics: Record<string, boolean>;
   warnings: string[];
+}
+
+export interface AnalyticsLabWorkspaceState {
+  selectedReportId: string;
+  selectedPlatforms: SocialPlatform[];
+  activePlatformFilter: 'ALL' | SocialPlatform;
+  excludedFileIds: string[];
+  datePreset: 'all' | '7d' | '14d' | '30d' | '90d';
 }
 
 export interface AnalyticsSummary {

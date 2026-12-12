@@ -1,13 +1,16 @@
 import {
   AiSelectionConfig,
+  ALL_PLATFORMS,
   AnalysisMode,
   AnalyticsDatasetFile,
+  AnalyticsLabWorkspaceState,
   AnalyticsReport,
   BrandProfile,
   CalendarItemStatus,
   CalendarPlan,
   ChatMessage,
   ChatSession,
+  DatasetPlatformConfidence,
   PlatformCompetitorRecord,
   PlatformCompetitorResult,
   PostDeepDiveRecord,
@@ -27,6 +30,7 @@ const KEYS = {
   ACTIVE_SESSION: 'bloom_active_session_v1',
   CALENDARS: 'bloom_calendars_v1',
   ANALYTICS: 'bloom_analytics_v1',
+  ANALYTICS_LAB_PREFS: 'bloom_analytics_lab_prefs_v1',
   STUDIO_DRAFTS: 'bloom_studio_drafts_v1',
   THEME: 'bloom_theme_v1',
   AI_CONFIG: 'bloom_ai_selection_v1',
@@ -456,6 +460,19 @@ function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
         latest: asString(raw.dateWindow.latest),
       }
     : null;
+  const rawAssigned = typeof raw.assignedPlatform === 'string' ? raw.assignedPlatform.trim() : '';
+  const assignedPlatform = (ALL_PLATFORMS as readonly string[]).includes(rawAssigned)
+    ? (rawAssigned as SocialPlatform)
+    : '';
+  const rawConf = typeof raw.platformConfidence === 'string' ? raw.platformConfidence : '';
+  const platformConfidence: DatasetPlatformConfidence | undefined =
+    rawConf === 'verified_column' ||
+    rawConf === 'inferred_structure' ||
+    rawConf === 'manual' ||
+    rawConf === 'unidentified'
+      ? rawConf
+      : undefined;
+
   return {
     id: asString(raw.id, `file-${Math.random().toString(36).slice(2, 7)}`),
     fileName: asString(raw.fileName, 'uploaded.csv'),
@@ -465,6 +482,11 @@ function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
     duplicatesRemoved: asNumber(raw.duplicatesRemoved, 0),
     dateWindow: dw && dw.earliest && dw.latest ? dw : null,
     platforms: asStringArray(raw.platforms),
+    ...(assignedPlatform !== undefined ? { assignedPlatform } : {}),
+    ...(platformConfidence ? { platformConfidence } : {}),
+    ...(typeof raw.platformIdentificationNote === 'string' && raw.platformIdentificationNote
+      ? { platformIdentificationNote: raw.platformIdentificationNote }
+      : {}),
     headers: asStringArray(raw.headers),
     columnMapping: isPlainObject(raw.columnMapping)
       ? (raw.columnMapping as AnalyticsDatasetFile['columnMapping'])
@@ -703,6 +725,46 @@ export function loadBrandScopes(defaultBrandId: string): Record<string, StoredAn
 
 export function saveBrandScopes(scopes: Record<string, StoredAnalysisScope>): SaveResult {
   return safeWrite(KEYS.BRAND_SCOPES, scopes);
+}
+
+export function loadAllAnalyticsLabPrefs(): Record<string, AnalyticsLabWorkspaceState> {
+  const rawMap = safeReadObject<Record<string, unknown>>(KEYS.ANALYTICS_LAB_PREFS);
+  const clean: Record<string, AnalyticsLabWorkspaceState> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (!isPlainObject(v)) continue;
+    const selectedPlatforms = Array.isArray(v.selectedPlatforms)
+      ? v.selectedPlatforms.filter((p): p is SocialPlatform =>
+          typeof p === 'string' && (ALL_PLATFORMS as readonly string[]).includes(p)
+        )
+      : [];
+    const activeFilter =
+      typeof v.activePlatformFilter === 'string' &&
+      (v.activePlatformFilter === 'ALL' ||
+        (ALL_PLATFORMS as readonly string[]).includes(v.activePlatformFilter))
+        ? (v.activePlatformFilter as 'ALL' | SocialPlatform)
+        : 'ALL';
+    const datePreset =
+      v.datePreset === '7d' ||
+      v.datePreset === '14d' ||
+      v.datePreset === '30d' ||
+      v.datePreset === '90d'
+        ? v.datePreset
+        : 'all';
+    clean[k] = {
+      selectedReportId: typeof v.selectedReportId === 'string' ? v.selectedReportId : '',
+      selectedPlatforms,
+      activePlatformFilter: activeFilter,
+      excludedFileIds: asStringArray(v.excludedFileIds),
+      datePreset,
+    };
+  }
+  return clean;
+}
+
+export function saveAllAnalyticsLabPrefs(
+  prefs: Record<string, AnalyticsLabWorkspaceState>
+): SaveResult {
+  return safeWrite(KEYS.ANALYTICS_LAB_PREFS, prefs);
 }
 
 export function normalizePostDeepDiveResult(raw: unknown, fallbackPlatform: SocialPlatform): PostDeepDiveResult {
