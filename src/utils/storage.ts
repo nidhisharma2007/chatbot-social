@@ -1,0 +1,818 @@
+import {
+  AiSelectionConfig,
+  AnalysisMode,
+  AnalyticsDatasetFile,
+  AnalyticsReport,
+  BrandProfile,
+  CalendarItemStatus,
+  CalendarPlan,
+  ChatMessage,
+  ChatSession,
+  PlatformCompetitorRecord,
+  PlatformCompetitorResult,
+  PostDeepDiveRecord,
+  PostDeepDiveResult,
+  SocialPlatform,
+  StudioDeliverable,
+  StudioDraftRecord,
+} from '../types/bloom';
+
+export const BRANDLESS_SCOPE_ID = '__unassigned__';
+const NO_BRAND_SENTINEL = '__none__';
+
+const KEYS = {
+  BRANDS: 'bloom_brands_v1',
+  ACTIVE_BRAND: 'bloom_active_brand_v1',
+  SESSIONS: 'bloom_sessions_v1',
+  ACTIVE_SESSION: 'bloom_active_session_v1',
+  CALENDARS: 'bloom_calendars_v1',
+  ANALYTICS: 'bloom_analytics_v1',
+  STUDIO_DRAFTS: 'bloom_studio_drafts_v1',
+  THEME: 'bloom_theme_v1',
+  AI_CONFIG: 'bloom_ai_selection_v1',
+  ANALYSIS_SCOPE: 'bloom_analysis_scope_v1',
+  BRAND_SCOPES: 'bloom_brand_scopes_v1',
+  POST_ANALYSES: 'bloom_post_analyses_v1',
+  COMPETITOR_INTEL: 'bloom_competitor_intel_v1',
+  SAMPLE_CLEANED: 'bloom_sample_cleaned_v1',
+} as const;
+
+export interface SaveResult {
+  ok: boolean;
+  error?: string;
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function asString(val: unknown, fallback = ''): string {
+  return typeof val === 'string' ? val : fallback;
+}
+
+function asNumber(val: unknown, fallback = 0): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function asStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val.map((item) => (typeof item === 'string' ? item : String(item ?? ''))).filter(Boolean);
+}
+
+export function normalizeBrand(raw: Partial<BrandProfile> & { id: string }): BrandProfile {
+  return {
+    id: raw.id,
+    name: raw.name?.trim() || 'Untitled Brand',
+    isSample: false,
+    industry: raw.industry || '',
+    description: raw.description || '',
+    websiteUrl: raw.websiteUrl || '',
+    socialLinks: raw.socialLinks && typeof raw.socialLinks === 'object' ? raw.socialLinks : {},
+    products: raw.products || '',
+    targetAudience: raw.targetAudience || '',
+    targetLocations: raw.targetLocations || '',
+    voiceTone: raw.voiceTone || '',
+    colorPalette:
+      Array.isArray(raw.colorPalette) && raw.colorPalette.length > 0
+        ? raw.colorPalette
+        : ['#06B6D4', '#0A101F', '#E2E8F0', '#F8FAFC'],
+    visualIdentity: raw.visualIdentity || '',
+    goals: raw.goals || '',
+    preferredPlatforms:
+      Array.isArray(raw.preferredPlatforms) && raw.preferredPlatforms.length > 0
+        ? raw.preferredPlatforms
+        : ['Instagram', 'TikTok'],
+    competitors: raw.competitors || '',
+    contentThemes: raw.contentThemes || '',
+    keywordsAndHashtags: raw.keywordsAndHashtags || '',
+    guidelinesText: raw.guidelinesText || '',
+    updatedAt: raw.updatedAt || new Date().toISOString(),
+  };
+}
+
+export function createBlankBrand(name: string, industry = ''): BrandProfile {
+  return {
+    id: `brand-${Date.now()}`,
+    name: name.trim() || 'New Brand',
+    isSample: false,
+    industry: industry.trim(),
+    description: '',
+    websiteUrl: '',
+    socialLinks: {},
+    products: '',
+    targetAudience: '',
+    targetLocations: '',
+    voiceTone: '',
+    colorPalette: ['#06B6D4', '#0A101F', '#E2E8F0', '#F8FAFC'],
+    visualIdentity: '',
+    goals: '',
+    preferredPlatforms: ['Instagram', 'TikTok'],
+    competitors: '',
+    contentThemes: '',
+    keywordsAndHashtags: '',
+    guidelinesText: '',
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function duplicateBrandProfile(source: BrandProfile, existingNames: string[]): BrandProfile {
+  const baseName = `${source.name.replace(/\s*\(Copy(?:\s+\d+)?\)$/i, '')} (Copy)`;
+  let candidate = baseName;
+  let counter = 2;
+  const lowerSet = new Set(existingNames.map((n) => n.toLowerCase()));
+  while (lowerSet.has(candidate.toLowerCase())) {
+    candidate = `${source.name.replace(/\s*\(Copy(?:\s+\d+)?\)$/i, '')} (Copy ${counter})`;
+    counter += 1;
+  }
+
+  return {
+    ...source,
+    id: `brand-${Date.now()}`,
+    name: candidate,
+    isSample: false,
+    socialLinks: { ...(source.socialLinks || {}) },
+    colorPalette: [...(source.colorPalette || ['#06B6D4', '#0A101F', '#E2E8F0', '#F8FAFC'])],
+    preferredPlatforms: [...(source.preferredPlatforms || ['Instagram', 'TikTok'])],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export const BLOOM_INTRO_MESSAGE = `Hello! I'm Bloom, your Adaptive Social Media Co-Pilot.
+
+I can help you develop social media strategies, create platform-specific content, analyze images and competitor posts, evaluate analytics, plan campaigns, and discover new growth opportunities.
+
+You can describe an idea, share a goal, or upload creatives, screenshots, brand briefs, or analytics CSV files — with or without an active Brand Workspace.
+
+What are we growing today?`;
+
+export function createInitialSession(
+  brandId: string,
+  brandName?: string,
+  meta?: { modelLabel?: string; platforms?: SocialPlatform[]; analysisMode?: AnalysisMode }
+): ChatSession {
+  const now = new Date().toISOString();
+  const intro = brandName
+    ? `Hello! I'm Bloom, your Adaptive Social Media Co-Pilot for **${brandName}**.\n\nAll strategies, content, competitor analysis, and datasets in this workspace are isolated to **${brandName}**. Share a goal or upload creatives, documents, or analytics files to get started.`
+    : BLOOM_INTRO_MESSAGE;
+
+  return {
+    id: `session-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title: brandName ? `${brandName} Strategy` : 'New Strategy Session',
+    brandId: brandId || BRANDLESS_SCOPE_ID,
+    modelLabel: meta?.modelLabel,
+    platforms: meta?.platforms,
+    analysisMode: meta?.analysisMode,
+    workspaceContext: 'copilot',
+    createdAt: now,
+    updatedAt: now,
+    messages: [
+      {
+        id: `msg-intro-${Date.now()}`,
+        role: 'assistant',
+        content: intro,
+        timestamp: now,
+      },
+    ],
+  };
+}
+
+function safeRead<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed === null || parsed === undefined ? fallback : (parsed as T);
+  } catch {
+    return fallback;
+  }
+}
+
+function safeReadArray<T>(key: string): T[] {
+  const val = safeRead<unknown>(key, []);
+  return Array.isArray(val) ? (val as T[]) : [];
+}
+
+function safeReadObject<T extends object>(key: string): Partial<T> {
+  const val = safeRead<unknown>(key, {});
+  return isPlainObject(val) ? (val as Partial<T>) : {};
+}
+
+function safeWrite(key: string, value: unknown): SaveResult {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Browser storage quota exceeded',
+    };
+  }
+}
+
+function runSampleCleanupMigrationIfNeeded(): void {
+  try {
+    if (localStorage.getItem(KEYS.SAMPLE_CLEANED) === '1') return;
+    localStorage.setItem(KEYS.SAMPLE_CLEANED, '1');
+
+    const rawBrands = safeReadArray<unknown>(KEYS.BRANDS).filter(
+      (item): item is Partial<BrandProfile> & { id: string } =>
+        isPlainObject(item) && typeof item.id === 'string' && item.id.trim().length > 0
+    );
+
+    const rawReports = safeReadArray<unknown>(KEYS.ANALYTICS);
+    const cleanedReports = rawReports.filter((r) => {
+      if (!isPlainObject(r)) return false;
+      const id = String(r.id || '');
+      const isSampleFlag =
+        Boolean(r.isSample) ||
+        id.startsWith('rep-sample-') ||
+        /sample dataset/i.test(String(r.fileName || ''));
+      return !isSampleFlag;
+    });
+    if (cleanedReports.length !== rawReports.length) {
+      safeWrite(KEYS.ANALYTICS, cleanedReports);
+    }
+
+    const rawCalendars = safeReadArray<unknown>(KEYS.CALENDARS);
+    const rawSessions = safeReadArray<unknown>(KEYS.SESSIONS);
+
+    const isUntouchedSampleBrand = (b: Partial<BrandProfile> & { id: string }): boolean => {
+      const looksLikeSeed =
+        b.id === 'brand-default-1' || b.isSample === true || b.name === 'Atelier Botanical';
+      if (!looksLikeSeed) return false;
+
+      const hasRealReports = cleanedReports.some((r) => isPlainObject(r) && r.brandId === b.id);
+      const hasCalendars = rawCalendars.some((c) => isPlainObject(c) && c.brandId === b.id);
+      const userTypedMessages = rawSessions.some((s) => {
+        if (!isPlainObject(s) || s.brandId !== b.id || !Array.isArray(s.messages)) return false;
+        return s.messages.some((m) => isPlainObject(m) && m.role === 'user');
+      });
+      return !hasRealReports && !hasCalendars && !userTypedMessages;
+    };
+
+    const filteredBrands = rawBrands
+      .filter((b) => !isUntouchedSampleBrand(b))
+      .map((b) => normalizeBrand({ ...b, isSample: false }));
+
+    safeWrite(KEYS.BRANDS, filteredBrands);
+
+    const keptBrandIds = new Set(filteredBrands.map((b) => b.id));
+    keptBrandIds.add(BRANDLESS_SCOPE_ID);
+
+    if (rawSessions.length > 0) {
+      const cleanedSessions = rawSessions.filter(
+        (s) => isPlainObject(s) && typeof s.brandId === 'string' && keptBrandIds.has(s.brandId)
+      );
+      safeWrite(KEYS.SESSIONS, cleanedSessions);
+    }
+
+    const activeBrand = safeRead<unknown>(KEYS.ACTIVE_BRAND, '');
+    if (
+      typeof activeBrand === 'string' &&
+      activeBrand &&
+      activeBrand !== NO_BRAND_SENTINEL &&
+      !keptBrandIds.has(activeBrand)
+    ) {
+      safeWrite(KEYS.ACTIVE_BRAND, filteredBrands[0]?.id || NO_BRAND_SENTINEL);
+    }
+  } catch {
+    // Ignore storage migration errors
+  }
+}
+
+export function loadBrands(): BrandProfile[] {
+  runSampleCleanupMigrationIfNeeded();
+  const rawList = safeReadArray<unknown>(KEYS.BRANDS);
+  const validList = rawList.filter(
+    (item): item is Partial<BrandProfile> & { id: string } =>
+      isPlainObject(item) && typeof item.id === 'string' && item.id.trim().length > 0
+  );
+  return validList.map(normalizeBrand);
+}
+
+export function saveBrands(brands: BrandProfile[]): SaveResult {
+  return safeWrite(KEYS.BRANDS, brands);
+}
+
+export function loadActiveBrandId(brands: BrandProfile[] = []): string {
+  if (!Array.isArray(brands) || brands.length === 0) return '';
+  const stored = safeRead<unknown>(KEYS.ACTIVE_BRAND, '');
+  if (stored === NO_BRAND_SENTINEL) return '';
+  if (typeof stored === 'string' && stored && brands.some((b) => b.id === stored)) return stored;
+  return brands[0]?.id || '';
+}
+
+export function saveActiveBrandId(id: string): SaveResult {
+  return safeWrite(KEYS.ACTIVE_BRAND, id ? id : NO_BRAND_SENTINEL);
+}
+
+function normalizeMessage(raw: unknown): ChatMessage | null {
+  if (!isPlainObject(raw) || typeof raw.content !== 'string') return null;
+  return {
+    id: asString(raw.id, `msg-${Math.random().toString(36).slice(2, 8)}`),
+    role: raw.role === 'user' ? 'user' : 'assistant',
+    content: raw.content,
+    modes: Array.isArray(raw.modes) ? (raw.modes as ChatMessage['modes']) : undefined,
+    platforms: Array.isArray(raw.platforms)
+      ? (raw.platforms as SocialPlatform[])
+      : undefined,
+    analysisMode: raw.analysisMode === 'individual' ? 'individual' : raw.analysisMode === 'cross' ? 'cross' : undefined,
+    modelLabel: typeof raw.modelLabel === 'string' ? raw.modelLabel : undefined,
+    attachments: Array.isArray(raw.attachments)
+      ? (raw.attachments.filter(isPlainObject) as unknown as ChatMessage['attachments'])
+      : undefined,
+    sources: Array.isArray(raw.sources)
+      ? (raw.sources.filter(isPlainObject) as unknown as ChatMessage['sources'])
+      : undefined,
+    postCards: Array.isArray(raw.postCards)
+      ? (raw.postCards.filter(isPlainObject) as unknown as ChatMessage['postCards'])
+      : undefined,
+    timestamp: asString(raw.timestamp, new Date().toISOString()),
+  };
+}
+
+export function loadSessions(defaultBrandId: string, defaultBrandName?: string): ChatSession[] {
+  const scopeId = defaultBrandId || BRANDLESS_SCOPE_ID;
+  const rawList = safeReadArray<unknown>(KEYS.SESSIONS);
+  const validList = rawList.filter(
+    (s): s is Record<string, unknown> =>
+      isPlainObject(s) && typeof s.id === 'string' && Array.isArray(s.messages)
+  );
+  if (validList.length === 0) {
+    const initial = createInitialSession(scopeId, defaultBrandName);
+    safeWrite(KEYS.SESSIONS, [initial]);
+    return [initial];
+  }
+  return validList.map((s) => {
+    const messages = (s.messages as unknown[])
+      .map(normalizeMessage)
+      .filter((m): m is ChatMessage => m !== null);
+    return {
+      id: asString(s.id),
+      title: asString(s.title, 'Strategy Session'),
+      brandId: asString(s.brandId) || scopeId,
+      modelLabel: typeof s.modelLabel === 'string' ? s.modelLabel : undefined,
+      platforms: Array.isArray(s.platforms) ? (s.platforms as SocialPlatform[]) : undefined,
+      analysisMode: s.analysisMode === 'individual' ? 'individual' : s.analysisMode === 'cross' ? 'cross' : undefined,
+      workspaceContext: typeof s.workspaceContext === 'string' ? s.workspaceContext : undefined,
+      createdAt: asString(s.createdAt, asString(s.updatedAt, new Date().toISOString())),
+      updatedAt: asString(s.updatedAt, new Date().toISOString()),
+      messages,
+    };
+  });
+}
+
+export function saveSessions(sessions: ChatSession[]): SaveResult {
+  const compact = sessions.slice(0, 40).map((s) => ({
+    ...s,
+    messages: (Array.isArray(s.messages) ? s.messages : []).slice(-40).map((m) => ({
+      ...m,
+      attachments: Array.isArray(m.attachments)
+        ? m.attachments.map((a) => ({
+            name: a.name,
+            kind: a.kind,
+            mimeType: a.mimeType,
+          }))
+        : undefined,
+    })),
+  }));
+  return safeWrite(KEYS.SESSIONS, compact);
+}
+
+export function loadActiveSessionId(sessions: ChatSession[]): string {
+  const stored = safeRead<unknown>(KEYS.ACTIVE_SESSION, '');
+  if (typeof stored === 'string' && stored && sessions.some((s) => s.id === stored)) return stored;
+  return sessions[0]?.id || '';
+}
+
+export function saveActiveSessionId(id: string): SaveResult {
+  return safeWrite(KEYS.ACTIVE_SESSION, id);
+}
+
+export function loadCalendars(fallbackBrandId = BRANDLESS_SCOPE_ID): CalendarPlan[] {
+  const list = safeReadArray<unknown>(KEYS.CALENDARS);
+  return list
+    .filter((c): c is Record<string, unknown> => isPlainObject(c) && typeof c.id === 'string')
+    .map((c) => {
+      const items = Array.isArray(c.items)
+        ? c.items.filter(isPlainObject).map((it, idx) => ({
+            id: asString(it.id, `cal-item-${idx}`),
+            date: asString(it.date, ''),
+            dayLabel: asString(it.dayLabel, ''),
+            platform: asString(it.platform, 'Instagram') as SocialPlatform,
+            contentPillar: asString(it.contentPillar, 'Strategy'),
+            topic: asString(it.topic, 'Untitled Post'),
+            format: asString(it.format, 'Post'),
+            hook: asString(it.hook, ''),
+            creativeDirection: asString(it.creativeDirection, ''),
+            captionBrief: asString(it.captionBrief, ''),
+            cta: asString(it.cta, ''),
+            objective: asString(it.objective, ''),
+            recommendedTime: asString(it.recommendedTime, ''),
+            status: (['Planned', 'Drafting', 'Ready', 'Published'].includes(String(it.status))
+              ? it.status
+              : 'Planned') as CalendarItemStatus,
+          }))
+        : [];
+      const milestones = Array.isArray(c.milestones)
+        ? c.milestones.filter(isPlainObject).map((m, idx) => ({
+            id: asString(m.id, `ms-${idx}`),
+            title: asString(m.title, 'Milestone'),
+            dueDate: asString(m.dueDate, ''),
+            done: Boolean(m.done),
+          }))
+        : [];
+
+      return {
+        id: asString(c.id),
+        brandId: asString(c.brandId) || fallbackBrandId,
+        title: asString(c.title, 'Campaign Plan'),
+        durationDays: asNumber(c.durationDays, 14),
+        goal: asString(c.goal, ''),
+        platforms: Array.isArray(c.platforms) ? (c.platforms as SocialPlatform[]) : undefined,
+        targetAudience: typeof c.targetAudience === 'string' ? c.targetAudience : '',
+        performanceGoals: asStringArray(c.performanceGoals),
+        milestones,
+        weeklyThemes: asStringArray(c.weeklyThemes),
+        batchingRecommendations: asStringArray(c.batchingRecommendations),
+        repurposingOpportunities: asStringArray(c.repurposingOpportunities),
+        items,
+        campaignRequirements:
+          typeof c.campaignRequirements === 'string' ? c.campaignRequirements : '',
+        createdAt: asString(c.createdAt, new Date().toISOString()),
+      };
+    });
+}
+
+export function saveCalendars(calendars: CalendarPlan[]): SaveResult {
+  return safeWrite(KEYS.CALENDARS, calendars.slice(0, 24));
+}
+
+function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
+  if (!isPlainObject(raw)) return null;
+  const dw = isPlainObject(raw.dateWindow)
+    ? {
+        earliest: asString(raw.dateWindow.earliest),
+        latest: asString(raw.dateWindow.latest),
+      }
+    : null;
+  return {
+    id: asString(raw.id, `file-${Math.random().toString(36).slice(2, 7)}`),
+    fileName: asString(raw.fileName, 'uploaded.csv'),
+    sizeBytes: asNumber(raw.sizeBytes, 0),
+    uploadedAt: asString(raw.uploadedAt, new Date().toISOString()),
+    rowCount: asNumber(raw.rowCount, 0),
+    duplicatesRemoved: asNumber(raw.duplicatesRemoved, 0),
+    dateWindow: dw && dw.earliest && dw.latest ? dw : null,
+    platforms: asStringArray(raw.platforms),
+    headers: asStringArray(raw.headers),
+    columnMapping: isPlainObject(raw.columnMapping)
+      ? (raw.columnMapping as AnalyticsDatasetFile['columnMapping'])
+      : {},
+    presentMetrics: isPlainObject(raw.presentMetrics)
+      ? (raw.presentMetrics as Record<string, boolean>)
+      : {},
+    warnings: asStringArray(raw.warnings),
+  };
+}
+
+export function loadAnalyticsReports(fallbackBrandId = BRANDLESS_SCOPE_ID): AnalyticsReport[] {
+  const list = safeReadArray<unknown>(KEYS.ANALYTICS);
+  return list
+    .filter(
+      (r): r is Record<string, unknown> =>
+        isPlainObject(r) &&
+        typeof r.id === 'string' &&
+        isPlainObject(r.summary) &&
+        Array.isArray(r.rows)
+    )
+    .map((r) => {
+      const rawAi = isPlainObject(r.aiInsights) ? r.aiInsights : {};
+      const rawSummary = isPlainObject(r.summary) ? r.summary : {};
+      const files = Array.isArray(r.files)
+        ? r.files.map(normalizeDatasetFile).filter((f): f is AnalyticsDatasetFile => f !== null)
+        : undefined;
+
+      return {
+        id: asString(r.id),
+        brandId: asString(r.brandId) || fallbackBrandId,
+        isSample: false,
+        fileName: asString(r.fileName, 'Uploaded Dataset'),
+        createdAt: asString(r.createdAt, new Date().toISOString()),
+        files,
+        duplicatesRemoved: asNumber(r.duplicatesRemoved, 0),
+        presentMetrics: isPlainObject(r.presentMetrics)
+          ? (r.presentMetrics as Record<string, boolean>)
+          : undefined,
+        warnings: Array.isArray(r.warnings) ? asStringArray(r.warnings) : undefined,
+        summary: {
+          totalPosts: asNumber(rawSummary.totalPosts, 0),
+          totalViews: asNumber(rawSummary.totalViews, 0),
+          totalReach: asNumber(rawSummary.totalReach, 0),
+          avgEngagementRate: asNumber(rawSummary.avgEngagementRate, 0),
+          totalSaves: asNumber(rawSummary.totalSaves, 0),
+          totalShares: asNumber(rawSummary.totalShares, 0),
+          topFormat: asString(rawSummary.topFormat, 'N/A'),
+          bestPostTitle: asString(rawSummary.bestPostTitle, 'N/A'),
+          weakPostTitle: asString(rawSummary.weakPostTitle, 'N/A'),
+        },
+        platformBreakdown: Array.isArray(r.platformBreakdown)
+          ? (r.platformBreakdown as AnalyticsReport['platformBreakdown'])
+          : [],
+        formatBreakdown: Array.isArray(r.formatBreakdown)
+          ? (r.formatBreakdown as AnalyticsReport['formatBreakdown'])
+          : [],
+        rows: Array.isArray(r.rows) ? (r.rows as AnalyticsReport['rows']) : [],
+        aiInsights: {
+          verifiedFindings: asStringArray(rawAi.verifiedFindings),
+          aiEstimates: asStringArray(rawAi.aiEstimates),
+          contentRankingsSummary: asString(rawAi.contentRankingsSummary),
+          audienceAndFormatPatterns: asString(rawAi.audienceAndFormatPatterns),
+          nextActions: asStringArray(rawAi.nextActions),
+          roadmapPhases: Array.isArray(rawAi.roadmapPhases)
+            ? (rawAi.roadmapPhases as AnalyticsReport['aiInsights']['roadmapPhases'])
+            : [],
+        },
+      };
+    });
+}
+
+export function saveAnalyticsReports(reports: AnalyticsReport[]): SaveResult {
+  return safeWrite(KEYS.ANALYTICS, reports.slice(0, 20));
+}
+
+export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDraftRecord[] {
+  const list = safeReadArray<unknown>(KEYS.STUDIO_DRAFTS);
+  return list
+    .filter(
+      (d): d is Record<string, unknown> =>
+        isPlainObject(d) && typeof d.id === 'string' && isPlainObject(d.deliverable)
+    )
+    .map((d) => {
+      const del = d.deliverable as Record<string, unknown>;
+      const seo = isPlainObject(del.seoStrategy) ? del.seoStrategy : {};
+      const deliverable: StudioDeliverable = {
+        deliverableType:
+          del.deliverableType === 'video_storyboard' || del.deliverableType === 'hooks_seo'
+            ? del.deliverableType
+            : 'multi_platform_pack',
+        title: asString(del.title, asString(d.title, 'Studio Draft')),
+        summary: asString(del.summary),
+        platformPacks: Array.isArray(del.platformPacks)
+          ? del.platformPacks.filter(isPlainObject).map((p) => ({
+              platform: asString(p.platform, 'Instagram') as SocialPlatform,
+              format: asString(p.format, 'Post'),
+              hook: asString(p.hook),
+              body: asString(p.body),
+              cta: asString(p.cta),
+              visualDirection: asString(p.visualDirection),
+              visualHeadline: typeof p.visualHeadline === 'string' ? p.visualHeadline : undefined,
+              visualSubtext: typeof p.visualSubtext === 'string' ? p.visualSubtext : undefined,
+              visualKicker: typeof p.visualKicker === 'string' ? p.visualKicker : undefined,
+              visualStyle: p.visualStyle as StudioDeliverable['platformPacks'][0]['visualStyle'],
+              aspectRatio: p.aspectRatio as StudioDeliverable['platformPacks'][0]['aspectRatio'],
+              seoKeywords: asStringArray(p.seoKeywords),
+              hashtags: asStringArray(p.hashtags),
+              postingNote: asString(p.postingNote),
+            }))
+          : [],
+        hookVariations: Array.isArray(del.hookVariations)
+          ? del.hookVariations.filter(isPlainObject).map((h) => ({
+              hook: asString(h.hook),
+              angle: asString(h.angle),
+              whyItWorks: asString(h.whyItWorks),
+            }))
+          : [],
+        seoStrategy: {
+          primaryKeywords: asStringArray(seo.primaryKeywords),
+          searchIntent: asString(seo.searchIntent),
+          titles: asStringArray(seo.titles),
+          metaDescription: asString(seo.metaDescription),
+        },
+        storyboard: Array.isArray(del.storyboard)
+          ? (del.storyboard as StudioDeliverable['storyboard'])
+          : [],
+        bRollSuggestions: asStringArray(del.bRollSuggestions),
+        editingInstructions: asStringArray(del.editingInstructions),
+      };
+      return {
+        id: asString(d.id),
+        brandId: asString(d.brandId) || fallbackBrandId,
+        title: asString(d.title, deliverable.title),
+        topic: asString(d.topic),
+        objective: asString(d.objective),
+        formatLabel: asString(d.formatLabel, 'Multi-Platform Pack'),
+        platforms: Array.isArray(d.platforms) ? (d.platforms as SocialPlatform[]) : ['Instagram'],
+        deliverable,
+        createdAt: asString(d.createdAt, new Date().toISOString()),
+        updatedAt: asString(d.updatedAt, new Date().toISOString()),
+      };
+    });
+}
+
+export function saveStudioDrafts(drafts: StudioDraftRecord[]): SaveResult {
+  return safeWrite(KEYS.STUDIO_DRAFTS, drafts.slice(0, 40));
+}
+
+export function loadTheme(): 'light' | 'dark' {
+  const stored = safeRead<unknown>(KEYS.THEME, 'dark');
+  return stored === 'light' ? 'light' : 'dark';
+}
+
+export function saveTheme(theme: 'light' | 'dark'): SaveResult {
+  return safeWrite(KEYS.THEME, theme);
+}
+
+export const DEFAULT_AI_CONFIG: AiSelectionConfig = {
+  providerId: 'gemini_default',
+  modelId: 'gemini-4-hydrogen',
+  fallbackMode: 'ask',
+};
+
+export function loadAiConfig(): AiSelectionConfig {
+  const stored = safeReadObject<AiSelectionConfig>(KEYS.AI_CONFIG);
+  return {
+    providerId:
+      typeof stored.providerId === 'string' && stored.providerId
+        ? stored.providerId
+        : DEFAULT_AI_CONFIG.providerId,
+    modelId:
+      typeof stored.modelId === 'string' && stored.modelId
+        ? stored.modelId
+        : DEFAULT_AI_CONFIG.modelId,
+    fallbackMode:
+      stored.fallbackMode === 'auto_free' ||
+      stored.fallbackMode === 'off' ||
+      stored.fallbackMode === 'ask'
+        ? stored.fallbackMode
+        : DEFAULT_AI_CONFIG.fallbackMode,
+  };
+}
+
+export function saveAiConfig(config: AiSelectionConfig): SaveResult {
+  return safeWrite(KEYS.AI_CONFIG, config);
+}
+
+export interface StoredAnalysisScope {
+  mode: AnalysisMode;
+  focusedPlatform: SocialPlatform;
+  comparisonPlatforms?: SocialPlatform[];
+}
+
+export function loadAnalysisScope(defaultPlatform: SocialPlatform = 'Instagram'): StoredAnalysisScope {
+  const stored = safeReadObject<StoredAnalysisScope>(KEYS.ANALYSIS_SCOPE);
+  return {
+    mode: stored.mode === 'individual' ? 'individual' : 'cross',
+    focusedPlatform:
+      typeof stored.focusedPlatform === 'string' && stored.focusedPlatform
+        ? (stored.focusedPlatform as SocialPlatform)
+        : defaultPlatform,
+    comparisonPlatforms: Array.isArray(stored.comparisonPlatforms)
+      ? (stored.comparisonPlatforms as SocialPlatform[])
+      : undefined,
+  };
+}
+
+export function saveAnalysisScope(scope: StoredAnalysisScope): SaveResult {
+  return safeWrite(KEYS.ANALYSIS_SCOPE, scope);
+}
+
+export function loadBrandScopes(defaultBrandId: string): Record<string, StoredAnalysisScope> {
+  const rawMap = safeReadObject<Record<string, unknown>>(KEYS.BRAND_SCOPES);
+  const cleanMap: Record<string, StoredAnalysisScope> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (isPlainObject(v)) {
+      cleanMap[k] = {
+        mode: v.mode === 'individual' ? 'individual' : 'cross',
+        focusedPlatform:
+          typeof v.focusedPlatform === 'string' && v.focusedPlatform
+            ? (v.focusedPlatform as SocialPlatform)
+            : 'Instagram',
+        comparisonPlatforms: Array.isArray(v.comparisonPlatforms)
+          ? (v.comparisonPlatforms as SocialPlatform[])
+          : undefined,
+      };
+    }
+  }
+  const key = defaultBrandId || BRANDLESS_SCOPE_ID;
+  if (!cleanMap[key]) {
+    cleanMap[key] = loadAnalysisScope('Instagram');
+  }
+  return cleanMap;
+}
+
+export function saveBrandScopes(scopes: Record<string, StoredAnalysisScope>): SaveResult {
+  return safeWrite(KEYS.BRAND_SCOPES, scopes);
+}
+
+export function normalizePostDeepDiveResult(raw: unknown, fallbackPlatform: SocialPlatform): PostDeepDiveResult {
+  const r = isPlainObject(raw) ? raw : {};
+  const rewrite = isPlainObject(r.captionOrScriptRewrite) ? r.captionOrScriptRewrite : {};
+  const tweaks = isPlainObject(r.platformSpecificTweaks) ? r.platformSpecificTweaks : {};
+  const verdict =
+    r.performanceVerdict === 'Outperformer' ||
+    r.performanceVerdict === 'Solid' ||
+    r.performanceVerdict === 'Needs Optimization'
+      ? r.performanceVerdict
+      : 'Solid';
+
+  return {
+    platform: (asString(r.platform) || fallbackPlatform) as SocialPlatform,
+    postTitle: asString(r.postTitle, 'Analyzed Post'),
+    format: asString(r.format, 'Post'),
+    performanceVerdict: verdict,
+    verifiedMetricsUsed: asStringArray(r.verifiedMetricsUsed),
+    unavailableMetricsNotice: asString(r.unavailableMetricsNotice),
+    whyItPerformed: asString(r.whyItPerformed),
+    strengths: asStringArray(r.strengths),
+    weaknesses: asStringArray(r.weaknesses),
+    hookImprovements: asStringArray(r.hookImprovements),
+    captionOrScriptRewrite: {
+      hook: asString(rewrite.hook),
+      body: asString(rewrite.body),
+      cta: asString(rewrite.cta),
+    },
+    platformSpecificTweaks: {
+      titleOptions: asStringArray(tweaks.titleOptions),
+      thumbnailConcept: typeof tweaks.thumbnailConcept === 'string' ? tweaks.thumbnailConcept : undefined,
+      seoKeywordsOrTags: asStringArray(tweaks.seoKeywordsOrTags),
+      formatRecommendation: asString(tweaks.formatRecommendation),
+    },
+  };
+}
+
+export function loadPostAnalyses(fallbackBrandId = BRANDLESS_SCOPE_ID): PostDeepDiveRecord[] {
+  const list = safeReadArray<unknown>(KEYS.POST_ANALYSES);
+  return list
+    .filter(
+      (r): r is Record<string, unknown> =>
+        isPlainObject(r) && typeof r.id === 'string' && isPlainObject(r.result)
+    )
+    .map((r) => {
+      const platform = (asString(r.platform) || 'Instagram') as SocialPlatform;
+      return {
+        id: asString(r.id),
+        brandId: asString(r.brandId) || fallbackBrandId,
+        platform,
+        createdAt: asString(r.createdAt, new Date().toISOString()),
+        result: normalizePostDeepDiveResult(r.result, platform),
+      };
+    });
+}
+
+export function savePostAnalyses(records: PostDeepDiveRecord[]): SaveResult {
+  return safeWrite(KEYS.POST_ANALYSES, records.slice(0, 60));
+}
+
+export function normalizeCompetitorResult(
+  raw: unknown,
+  fallbackPlatform: SocialPlatform,
+  fallbackName: string
+): PlatformCompetitorResult {
+  const r = isPlainObject(raw) ? raw : {};
+  const formatsRaw = Array.isArray(r.contentFormatsUsed) ? r.contentFormatsUsed : [];
+  const contentFormatsUsed = formatsRaw.filter(isPlainObject).map((f) => ({
+    format: asString(f.format, 'Post'),
+    role: asString(f.role, ''),
+  }));
+
+  return {
+    platform: (asString(r.platform) || fallbackPlatform) as SocialPlatform,
+    competitorName: asString(r.competitorName, fallbackName),
+    positioningSummary: asString(r.positioningSummary),
+    observedVsEstimatedNote: asString(r.observedVsEstimatedNote),
+    contentFormatsUsed,
+    postingCadenceAnalysis: asString(r.postingCadenceAnalysis),
+    recurringThemes: asStringArray(r.recurringThemes),
+    engagementPatterns: asStringArray(r.engagementPatterns),
+    topPerformingAngles: asStringArray(r.topPerformingAngles),
+    gapsAndOpportunities: asStringArray(r.gapsAndOpportunities),
+    differentiationPlaybook: asStringArray(r.differentiationPlaybook),
+  };
+}
+
+export function loadCompetitorIntel(fallbackBrandId = BRANDLESS_SCOPE_ID): PlatformCompetitorRecord[] {
+  const list = safeReadArray<unknown>(KEYS.COMPETITOR_INTEL);
+  return list
+    .filter(
+      (r): r is Record<string, unknown> =>
+        isPlainObject(r) && typeof r.id === 'string' && isPlainObject(r.result)
+    )
+    .map((r) => {
+      const platform = (asString(r.platform) || 'Instagram') as SocialPlatform;
+      const competitorName = asString(r.competitorName, 'Competitor');
+      return {
+        id: asString(r.id),
+        brandId: asString(r.brandId) || fallbackBrandId,
+        platform,
+        competitorName,
+        notes: asString(r.notes),
+        createdAt: asString(r.createdAt, new Date().toISOString()),
+        result: normalizeCompetitorResult(r.result, platform, competitorName),
+      };
+    });
+}
+
+export function saveCompetitorIntel(records: PlatformCompetitorRecord[]): SaveResult {
+  return safeWrite(KEYS.COMPETITOR_INTEL, records.slice(0, 60));
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Bloom — Adaptive Social Media Co-Pilot",
+  "description": "Multimodal AI social media strategist, content studio, visual auditor, campaign calendar, and analytics co-pilot.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

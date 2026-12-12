@@ -1,0 +1,224 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #f4f7fb;
+    color: #0f172a;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  html.dark body {
+    background-color: #050811;
+    color: #e2e8f0;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars for dark intelligence workspace */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(56, 189, 248, 0.22);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.42);
+}
+
+/* Editorial Markdown styling for Bloom responses */
+.bloom-prose {
+  font-size: 0.9375rem;
+  line-height: 1.68;
+}
+
+.bloom-prose h1,
+.bloom-prose h2,
+.bloom-prose h3,
+.bloom-prose h4 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 1.35em;
+  margin-bottom: 0.55em;
+}
+
+.bloom-prose h1:first-child,
+.bloom-prose h2:first-child,
+.bloom-prose h3:first-child {
+  margin-top: 0;
+}
+
+.bloom-prose h2 {
+  font-size: 1.125rem;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.dark .bloom-prose h2 {
+  color: #f1f5f9;
+  border-bottom-color: rgba(34, 211, 238, 0.16);
+}
+
+.bloom-prose h3 {
+  font-size: 1rem;
+}
+
+.dark .bloom-prose h3 {
+  color: #e2e8f0;
+}
+
+.bloom-prose p {
+  margin-bottom: 0.8em;
+}
+
+.bloom-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.bloom-prose ul,
+.bloom-prose ol {
+  margin-bottom: 0.9em;
+  padding-left: 1.35em;
+}
+
+.bloom-prose ul {
+  list-style-type: disc;
+}
+
+.bloom-prose ol {
+  list-style-type: decimal;
+}
+
+.bloom-prose li {
+  margin-bottom: 0.35em;
+}
+
+.bloom-prose strong {
+  font-weight: 600;
+}
+
+.dark .bloom-prose strong {
+  color: #f8fafc;
+}
+
+.bloom-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.1em 0;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.bloom-prose th,
+.bloom-prose td {
+  text-align: left;
+  padding: 0.6rem 0.8rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  vertical-align: top;
+}
+
+.bloom-prose th {
+  font-weight: 600;
+  font-size: 0.75rem;
+  letter-spacing: 0.02em;
+  color: rgb(71, 85, 105);
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.dark .bloom-prose th {
+  color: rgb(103, 232, 249);
+  background: rgba(15, 23, 42, 0.75);
+  border-bottom-color: rgba(34, 211, 238, 0.18);
+}
+
+.dark .bloom-prose td {
+  border-bottom-color: rgba(148, 163, 184, 0.12);
+}
+
+.bloom-prose pre {
+  padding: 0.9rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+  margin: 0.9em 0;
+  font-size: 0.8125rem;
+  background: rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+}
+
+.dark .bloom-prose pre {
+  background: rgba(7, 11, 22, 0.85);
+  border-color: rgba(56, 189, 248, 0.18);
+}
+
+.bloom-prose blockquote {
+  padding: 0.7rem 1rem;
+  border-radius: 0.5rem;
+  margin: 0.9em 0;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.dark .bloom-prose blockquote {
+  border-color: rgba(139, 92, 246, 0.25);
+  background: rgba(15, 23, 42, 0.6);
+}
+
+@keyframes dashFlow {
+  to {
+    stroke-dashoffset: -32;
+  }
+}
+
+.animate-dash-flow {
+  stroke-dasharray: 6 10;
+  animation: dashFlow 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+  .animate-dash-flow {
+    animation: none !important;
+  }
+}

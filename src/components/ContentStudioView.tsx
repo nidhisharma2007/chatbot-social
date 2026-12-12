@@ -1,0 +1,1291 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'motion/react';
+import {
+  BookmarkCheck,
+  BookmarkPlus,
+  Check,
+  Copy,
+  Image as ImageIcon,
+  Pause,
+  Pencil,
+  Play,
+  Trash2,
+} from 'lucide-react';
+import {
+  AiSelectionConfig,
+  ALL_PLATFORMS,
+  AnalysisMode,
+  BrandProfile,
+  PlatformContentPack,
+  SocialPlatform,
+  StudioDeliverable,
+  StudioDraftRecord,
+} from '../types/bloom';
+import { PLATFORM_SPECS } from '../utils/platformIntel';
+import { PlatformPostVisual } from './PlatformPostVisual';
+import { PlatformIcon } from './PlatformIcon';
+import { BloomCore } from './BloomCore';
+import { safeFetchJson } from '../utils/safeApi';
+
+interface ContentStudioViewProps {
+  brand: BrandProfile | null;
+  scopeId: string;
+  aiConfig?: AiSelectionConfig;
+  savedDrafts: StudioDraftRecord[];
+  onSaveDraft: (draft: StudioDraftRecord) => void;
+  onUpdateDraft: (draft: StudioDraftRecord) => void;
+  onDeleteDraft: (id: string) => void;
+  prefillTopic?: string;
+  prefillPlatform?: SocialPlatform | null;
+}
+
+const OBJECTIVES = [
+  'Engagement & Saves',
+  'Follower Growth',
+  'Lead Generation',
+  'Product Sales & Conversions',
+  'Brand Awareness',
+];
+
+const DURATIONS = ['30 seconds', '45 seconds', '60 seconds', '90 seconds', '8–10 min YouTube'];
+
+const STUDIO_STEPS = [
+  { num: 1, label: 'Brand Context' },
+  { num: 2, label: 'Target Platform' },
+  { num: 3, label: 'Content Format' },
+  { num: 4, label: 'Topic & Objective' },
+  { num: 5, label: 'Generate' },
+  { num: 6, label: 'Edit & Save' },
+];
+
+type OutputTab =
+  | 'drafts'
+  | 'ideas'
+  | 'captions'
+  | 'scripts'
+  | 'hashtags'
+  | 'saved';
+
+export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
+  brand,
+  scopeId,
+  aiConfig,
+  savedDrafts,
+  onSaveDraft,
+  onUpdateDraft,
+  onDeleteDraft,
+  prefillTopic,
+  prefillPlatform,
+}) => {
+  // Independent local platform scope inside Content Studio
+  const [studioMode, setStudioMode] = useState<AnalysisMode>(
+    prefillPlatform ? 'individual' : 'cross'
+  );
+  const [focusedPlatform, setFocusedPlatform] = useState<SocialPlatform>(
+    prefillPlatform || brand?.preferredPlatforms?.[0] || 'Instagram'
+  );
+  const [selectedPlatforms, setSelectedPlatforms] = useState<SocialPlatform[]>(
+    prefillPlatform
+      ? [prefillPlatform]
+      : brand?.preferredPlatforms && brand.preferredPlatforms.length > 0
+      ? brand.preferredPlatforms.slice(0, 3)
+      : ['Instagram', 'TikTok']
+  );
+
+  const [deliverableType, setDeliverableType] = useState<
+    'multi_platform_pack' | 'video_storyboard' | 'hooks_seo'
+  >('multi_platform_pack');
+  const [topic, setTopic] = useState(prefillTopic || '');
+  const [objective, setObjective] = useState(OBJECTIVES[0]);
+  const [durationTarget, setDurationTarget] = useState(DURATIONS[1]);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [result, setResult] = useState<StudioDeliverable | null>(null);
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  const [activeOutputTab, setActiveOutputTab] = useState<OutputTab>(
+    savedDrafts.length > 0 ? 'saved' : 'drafts'
+  );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [includeVisuals, setIncludeVisuals] = useState<boolean>(true);
+  const [editingPackIndex, setEditingPackIndex] = useState<number | null>(null);
+
+  // Interactive Storyboard Pacing Playback
+  const [activeSceneIdx, setActiveSceneIdx] = useState<number>(0);
+  const [isPlayingPacing, setIsPlayingPacing] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (prefillTopic) setTopic(prefillTopic);
+  }, [prefillTopic]);
+
+  useEffect(() => {
+    if (prefillPlatform) {
+      setStudioMode('individual');
+      setFocusedPlatform(prefillPlatform);
+      setSelectedPlatforms([prefillPlatform]);
+    }
+  }, [prefillPlatform]);
+
+  useEffect(() => {
+    if (!isPlayingPacing || !result?.storyboard?.length) return;
+    const total = result.storyboard.length;
+    const timer = window.setInterval(() => {
+      setActiveSceneIdx((prev) => {
+        if (prev >= total - 1) {
+          setIsPlayingPacing(false);
+          return 0;
+        }
+        return prev + 1;
+      });
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [isPlayingPacing, result?.storyboard?.length]);
+
+  const currentStep = useMemo(() => {
+    if (result) return 6;
+    if (isGenerating) return 5;
+    if (topic.trim()) return 5;
+    return 4;
+  }, [result, isGenerating, topic]);
+
+  const activeTargetPlatforms = useMemo(
+    () => (studioMode === 'individual' ? [focusedPlatform] : selectedPlatforms),
+    [studioMode, focusedPlatform, selectedPlatforms]
+  );
+
+  const togglePlatform = (p: SocialPlatform) => {
+    if (studioMode === 'individual') {
+      setFocusedPlatform(p);
+      return;
+    }
+    setSelectedPlatforms((prev) =>
+      prev.includes(p) ? (prev.length > 1 ? prev.filter((x) => x !== p) : prev) : [...prev, p]
+    );
+  };
+
+  const handleGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!topic.trim() || isGenerating) return;
+    setIsGenerating(true);
+    setErrorMsg('');
+    setIsPlayingPacing(false);
+    setActiveSceneIdx(0);
+    setEditingPackIndex(null);
+    setActiveDraftId(null);
+
+    try {
+      const data = await safeFetchJson<StudioDeliverable>(
+        '/api/bloom/studio',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            topic,
+            objective,
+            deliverableType,
+            platforms: activeTargetPlatforms,
+            analysisMode: studioMode,
+            focusedPlatform: studioMode === 'individual' ? focusedPlatform : '',
+            durationTarget,
+            brand,
+            aiConfig,
+          }),
+        },
+        'Content generation failed.'
+      );
+      setResult(data);
+      if (deliverableType === 'video_storyboard') {
+        setActiveOutputTab('scripts');
+      } else if (deliverableType === 'hooks_seo') {
+        setActiveOutputTab('ideas');
+      } else {
+        setActiveOutputTab('drafts');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate studio pack.');
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleSaveCurrentDraft = () => {
+    if (!result) return;
+    const now = new Date().toISOString();
+    const formatLabel =
+      deliverableType === 'video_storyboard'
+        ? 'Video Script & Storyboard'
+        : deliverableType === 'hooks_seo'
+        ? 'Hooks & Social SEO'
+        : studioMode === 'individual'
+        ? `${focusedPlatform} Post Pack`
+        : 'Multi-Platform Pack';
+
+    if (activeDraftId) {
+      const existing = savedDrafts.find((d) => d.id === activeDraftId);
+      if (existing) {
+        onUpdateDraft({
+          ...existing,
+          title: result.title || existing.title,
+          topic: topic || existing.topic,
+          objective,
+          formatLabel,
+          platforms: activeTargetPlatforms,
+          deliverable: result,
+          updatedAt: now,
+        });
+        return;
+      }
+    }
+
+    const newDraft: StudioDraftRecord = {
+      id: `draft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      brandId: scopeId,
+      title: result.title || topic.slice(0, 48) || 'Studio Draft',
+      topic: topic || result.title,
+      objective,
+      formatLabel,
+      platforms: activeTargetPlatforms,
+      deliverable: result,
+      createdAt: now,
+      updatedAt: now,
+    };
+    onSaveDraft(newDraft);
+    setActiveDraftId(newDraft.id);
+  };
+
+  const handleLoadSavedDraft = (draft: StudioDraftRecord) => {
+    setResult(draft.deliverable);
+    setTopic(draft.topic);
+    setObjective(draft.objective || OBJECTIVES[0]);
+    if (draft.platforms.length === 1) {
+      setStudioMode('individual');
+      setFocusedPlatform(draft.platforms[0]);
+    } else if (draft.platforms.length > 1) {
+      setStudioMode('cross');
+      setSelectedPlatforms(draft.platforms);
+    }
+    setActiveDraftId(draft.id);
+    setEditingPackIndex(null);
+    setActiveOutputTab('drafts');
+  };
+
+  const updatePackField = (
+    idx: number,
+    patch: Partial<PlatformContentPack>
+  ) => {
+    if (!result) return;
+    const nextPacks = result.platformPacks.map((p, i) => (i === idx ? { ...p, ...patch } : p));
+    const nextResult: StudioDeliverable = {
+      ...result,
+      platformPacks: nextPacks,
+    };
+    setResult(nextResult);
+    if (activeDraftId) {
+      const existing = savedDrafts.find((d) => d.id === activeDraftId);
+      if (existing) {
+        onUpdateDraft({
+          ...existing,
+          deliverable: nextResult,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    }
+  };
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const activeScene = result?.storyboard?.[activeSceneIdx] || null;
+  const platformPacks = Array.isArray(result?.platformPacks) ? result.platformPacks : [];
+  const hookVariations = Array.isArray(result?.hookVariations) ? result.hookVariations : [];
+  const storyboard = Array.isArray(result?.storyboard) ? result.storyboard : [];
+  const bRollSuggestions = Array.isArray(result?.bRollSuggestions) ? result.bRollSuggestions : [];
+  const editingInstructions = Array.isArray(result?.editingInstructions)
+    ? result.editingInstructions
+    : [];
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-8 sm:px-8">
+      <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200/80 pb-6 dark:border-slate-800/80">
+        <div className="flex items-start gap-4">
+          <BloomCore
+            state={isGenerating ? 'generating' : result ? 'completed' : 'idle'}
+            size="md"
+            className="hidden sm:inline-flex"
+          />
+          <div>
+            <h2 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+              Content Studio & Asset Generator
+            </h2>
+            <p className="mt-1 max-w-2xl text-sm text-slate-600 dark:text-slate-400">
+              Generate platform-specific post drafts, content ideas, captions, spoken scripts, storyboards, and hashtag packs{brand ? ` tailored to ${brand.name}` : ' ready for any brand or creator workflow'}.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setActiveOutputTab('saved')}
+          className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:border-cyan-500/40 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
+        >
+          <BookmarkCheck className="h-3.5 w-3.5 text-cyan-500" />
+          <span>Saved Drafts ({savedDrafts.length})</span>
+        </button>
+      </div>
+
+      {/* 6-Step Guided Workflow Bar */}
+      <div className="mt-6 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+        {STUDIO_STEPS.map((step) => {
+          const done = step.num < currentStep || (step.num === 6 && Boolean(activeDraftId));
+          const active = step.num === currentStep && !done;
+          return (
+            <div
+              key={step.num}
+              className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                done
+                  ? 'border-emerald-500/35 bg-emerald-50/70 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-500/10 dark:text-emerald-300'
+                  : active
+                  ? 'border-cyan-500/50 bg-cyan-50/80 text-cyan-900 dark:border-cyan-400/40 dark:bg-cyan-500/12 dark:text-cyan-200'
+                  : 'border-slate-200/80 bg-white/70 text-slate-500 dark:border-slate-800/80 dark:bg-[#0A101F]/70 dark:text-slate-400'
+              }`}
+            >
+              <span
+                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-semibold tabular-nums ${
+                  done
+                    ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
+                    : active
+                    ? 'bg-cyan-600 text-white dark:bg-cyan-500 dark:text-slate-950'
+                    : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                }`}
+              >
+                {done ? <Check className="h-3 w-3" /> : step.num}
+              </span>
+              <span className="truncate font-medium">{step.label}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Studio Brief Form */}
+      <form
+        onSubmit={handleGenerate}
+        className="mt-6 rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 space-y-5 dark:border-slate-800/90 dark:bg-[#0A101F]/85"
+      >
+        {/* Step 1: Brand Context */}
+        <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#0D1528]/70">
+          <span className="font-semibold text-slate-700 dark:text-slate-300">
+            1. Brand Context:{' '}
+          </span>
+          {brand ? (
+            <span className="font-medium text-cyan-700 dark:text-cyan-300">
+              {brand.name}
+              {brand.voiceTone ? ` · Voice: ${brand.voiceTone}` : ''}
+            </span>
+          ) : (
+            <span className="text-slate-500 dark:text-slate-400">
+              No active brand selected (generating flexible, brand-agnostic assets)
+            </span>
+          )}
+        </div>
+
+        {/* Step 2 & 3: Format + Single/Multi-Platform Focus */}
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/90 p-1 dark:bg-[#060A15]">
+            {(
+              [
+                {
+                  id: 'multi_platform_pack',
+                  label:
+                    studioMode === 'individual'
+                      ? `${focusedPlatform} Post Drafts`
+                      : 'Multi-Platform Post Pack',
+                },
+                { id: 'video_storyboard', label: 'Video Script & Storyboard' },
+                { id: 'hooks_seo', label: 'Content Ideas, Hooks & SEO' },
+              ] as const
+            ).map((mode) => {
+              const active = deliverableType === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  onClick={() => setDeliverableType(mode.id)}
+                  className={`relative rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'text-slate-900 dark:text-cyan-200'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="studio-deliverable-type"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute inset-0 rounded-md bg-white shadow-xs dark:bg-[#131D35] dark:ring-1 dark:ring-cyan-400/25"
+                    />
+                  )}
+                  <span className="relative z-10">{mode.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100/90 p-1 dark:bg-[#060A15]">
+            {(
+              [
+                { id: 'cross', label: 'Multi-Platform Pack' },
+                { id: 'individual', label: 'Single Platform Focus' },
+              ] as const
+            ).map((sm) => {
+              const active = studioMode === sm.id;
+              return (
+                <button
+                  key={sm.id}
+                  type="button"
+                  onClick={() => setStudioMode(sm.id)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-white text-cyan-800 shadow-xs dark:bg-[#131D35] dark:text-cyan-300'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {sm.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Step 2: Target Platforms */}
+        <div>
+          <label className="mb-2 block text-xs font-semibold text-slate-800 dark:text-slate-200">
+            {studioMode === 'individual'
+              ? `2. Focused Platform (${focusedPlatform})`
+              : '2. Target Platforms (independent Studio selection — select one or more)'}
+          </label>
+          <div className="flex flex-wrap gap-2">
+            {ALL_PLATFORMS.map((p) => {
+              const active =
+                studioMode === 'individual'
+                  ? focusedPlatform === p
+                  : selectedPlatforms.includes(p);
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => togglePlatform(p)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-cyan-600 text-white dark:bg-cyan-500/20 dark:text-cyan-300 dark:ring-1 dark:ring-cyan-400/40'
+                      : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-400 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <PlatformIcon platform={p} size={14} />
+                  <span>{p}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {studioMode === 'individual' && PLATFORM_SPECS[focusedPlatform] && (
+          <div className="rounded-lg border border-cyan-500/30 bg-cyan-50/70 px-3.5 py-2.5 text-xs text-cyan-900 dark:border-cyan-400/30 dark:bg-cyan-500/10 dark:text-cyan-200">
+            <span className="font-semibold">{focusedPlatform} Best Practice: </span>
+            {PLATFORM_SPECS[focusedPlatform].studioGuidance}
+          </div>
+        )}
+
+        {/* Step 4: Topic & Objective */}
+        <div>
+          <label className="mb-1.5 block text-xs font-semibold text-slate-800 dark:text-slate-200">
+            4. Topic, Product Launch, or Campaign Concept
+          </label>
+          <textarea
+            rows={2}
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+            placeholder="e.g., 3 costly workflow mistakes teams make and how our product simplifies the process"
+            className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+            required
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Primary Objective
+            </label>
+            <select
+              value={objective}
+              onChange={(e) => setObjective(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+            >
+              {OBJECTIVES.map((obj) => (
+                <option key={obj} value={obj}>
+                  {obj}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Video Target Duration
+            </label>
+            <select
+              value={durationTarget}
+              onChange={(e) => setDurationTarget(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+            >
+              {DURATIONS.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
+          >
+            {errorMsg}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <button
+            type="button"
+            onClick={() => setIncludeVisuals((v) => !v)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              includeVisuals
+                ? 'border-cyan-500/60 bg-cyan-50 text-cyan-800 dark:border-cyan-400/45 dark:bg-cyan-500/15 dark:text-cyan-300'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-400'
+            }`}
+          >
+            <ImageIcon className="h-3.5 w-3.5" />
+            <span>{includeVisuals ? 'Include Post Visuals: On' : 'Include Post Visuals: Off'}</span>
+          </button>
+
+          <motion.button
+            whileTap={{ scale: 0.98 }}
+            type="submit"
+            disabled={isGenerating || !topic.trim()}
+            className="rounded-lg bg-cyan-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400 whitespace-nowrap"
+          >
+            {isGenerating ? 'Producing Studio Assets...' : '5. Generate Content Pack'}
+          </motion.button>
+        </div>
+      </form>
+
+      {/* Generating Skeleton */}
+      {isGenerating && (
+        <div className="mt-8 rounded-xl border border-cyan-500/30 bg-white/85 backdrop-blur-xl p-8 space-y-4 dark:border-cyan-400/25 dark:bg-[#0A101F]/85">
+          <div className="h-5 w-1/3 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-4 w-2/3 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+          <div className="h-48 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+        </div>
+      )}
+
+      {/* Structured Output Workspace + Persistent Saved Drafts */}
+      {!isGenerating && (result || savedDrafts.length > 0) && (
+        <motion.div
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.25 }}
+          className="mt-8 space-y-6"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="min-w-0">
+              {result ? (
+                <>
+                  <h3 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+                    {result.title}
+                  </h3>
+                  <p className="mt-1 max-w-3xl text-sm text-slate-600 dark:text-slate-400">
+                    {result.summary}
+                  </p>
+                </>
+              ) : (
+                <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  Saved Studio Drafts
+                </h3>
+              )}
+            </div>
+
+            {result && (
+              <button
+                type="button"
+                onClick={handleSaveCurrentDraft}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  activeDraftId
+                    ? 'border border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300'
+                    : 'bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950'
+                }`}
+              >
+                {activeDraftId ? (
+                  <>
+                    <BookmarkCheck className="h-3.5 w-3.5" />
+                    <span>Saved (Auto-Syncing Edits)</span>
+                  </>
+                ) : (
+                  <>
+                    <BookmarkPlus className="h-3.5 w-3.5" />
+                    <span>Save Draft</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+
+          {/* Organized Output Tabs */}
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/90 p-1 w-fit dark:bg-[#060A15]">
+            {(
+              [
+                ...(result
+                  ? [
+                      { id: 'drafts' as const, label: `Platform Drafts (${platformPacks.length})` },
+                      { id: 'ideas' as const, label: `Content Ideas (${hookVariations.length})` },
+                      { id: 'captions' as const, label: 'Captions & Copy' },
+                      { id: 'scripts' as const, label: 'Scripts & Storyboard' },
+                      { id: 'hashtags' as const, label: 'Hashtags & SEO' },
+                    ]
+                  : []),
+                { id: 'saved' as const, label: `Saved Drafts (${savedDrafts.length})` },
+              ]
+            ).map((tab) => {
+              const active = activeOutputTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveOutputTab(tab.id)}
+                  className={`relative rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'text-slate-900 dark:text-cyan-200'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="studio-output-tab"
+                      transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                      className="absolute inset-0 rounded-md bg-white shadow-xs dark:bg-[#131D35] dark:ring-1 dark:ring-cyan-400/25"
+                    />
+                  )}
+                  <span className="relative z-10">{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Tab 1: Platform-Specific Content & Post Drafts (with Inline Edit) */}
+          {activeOutputTab === 'drafts' && result && (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+              {platformPacks.map((pack, idx) => {
+                const fullCopy = `${pack.hook}\n\n${pack.body}\n\n${pack.cta}\n\n${(pack.hashtags || []).join(' ')}`;
+                const key = `pack-${idx}`;
+                const isEditing = editingPackIndex === idx;
+                return (
+                  <motion.div
+                    key={key}
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.25, delay: idx * 0.04 }}
+                    className="flex flex-col justify-between rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 dark:border-slate-800/90 dark:bg-[#0A101F]/85"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800/80">
+                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                          <PlatformIcon platform={pack.platform} size={15} />
+                          <span className="font-semibold text-slate-900 dark:text-slate-100">
+                            {pack.platform} · {pack.format} Draft
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingPackIndex(isEditing ? null : idx)}
+                            className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs ${
+                              isEditing
+                                ? 'bg-cyan-50 text-cyan-700 dark:bg-cyan-500/15 dark:text-cyan-300'
+                                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>{isEditing ? 'Done' : 'Edit'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => copyText(key, fullCopy)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-cyan-300"
+                          >
+                            {copiedKey === key ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-cyan-400" />
+                                <span>Copied</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="h-3.5 w-3.5" />
+                                <span>Copy</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing ? (
+                        <div className="mt-4 space-y-3 text-xs">
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Opening Hook
+                            </label>
+                            <input
+                              type="text"
+                              value={pack.hook}
+                              onChange={(e) => updatePackField(idx, { hook: e.target.value })}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Caption / Script Body
+                            </label>
+                            <textarea
+                              rows={4}
+                              value={pack.body}
+                              onChange={(e) => updatePackField(idx, { body: e.target.value })}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Call to Action
+                            </label>
+                            <input
+                              type="text"
+                              value={pack.cta}
+                              onChange={(e) => updatePackField(idx, { cta: e.target.value })}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Hashtags (space-separated)
+                            </label>
+                            <input
+                              type="text"
+                              value={(pack.hashtags || []).join(' ')}
+                              onChange={(e) =>
+                                updatePackField(idx, {
+                                  hashtags: e.target.value
+                                    .split(/\s+/)
+                                    .map((h) => h.trim())
+                                    .filter(Boolean),
+                                })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="mt-4 space-y-3 text-sm">
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Opening Hook
+                            </span>
+                            <p className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                              {pack.hook}
+                            </p>
+                          </div>
+
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Caption / Script Body
+                            </span>
+                            <p className="mt-0.5 whitespace-pre-wrap leading-relaxed text-slate-700 dark:text-slate-300">
+                              {pack.body}
+                            </p>
+                          </div>
+
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Call to Action
+                            </span>
+                            <p className="mt-0.5 text-slate-800 dark:text-slate-200">{pack.cta}</p>
+                          </div>
+
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Visual Presentation
+                            </span>
+                            <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                              {pack.visualDirection}
+                            </p>
+                          </div>
+
+                          {includeVisuals && (
+                            <div className="pt-2">
+                              <PlatformPostVisual pack={pack} brand={brand} />
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="mt-5 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-800/80 dark:text-slate-400 space-y-1">
+                      <p>
+                        <span className="font-medium text-slate-700 dark:text-slate-300">SEO:</span>{' '}
+                        {(pack.seoKeywords || []).join(', ')}
+                      </p>
+                      <p className="text-cyan-700 dark:text-cyan-300">
+                        {(pack.hashtags || []).join(' ')}
+                      </p>
+                      <p>{pack.postingNote}</p>
+                    </div>
+                  </motion.div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Tab 2: Content Ideas & Hook Variations */}
+          {activeOutputTab === 'ideas' && result && (
+            <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+              <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Content Ideas & Scroll-Stopping Hook Angles
+              </h4>
+              <div className="mt-4 divide-y divide-slate-200 dark:divide-slate-800">
+                {hookVariations.map((h, i) => (
+                  <div key={i} className="py-3.5 first:pt-0 last:pb-0">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-cyan-700 dark:text-cyan-300">
+                          {h.angle}
+                        </p>
+                        <p className="mt-0.5 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {h.hook}
+                        </p>
+                        <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                          {h.whyItWorks}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(`idea-${i}`, h.hook)}
+                        className="shrink-0 rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-cyan-300"
+                        aria-label="Copy idea"
+                      >
+                        {copiedKey === `idea-${i}` ? (
+                          <Check className="h-3.5 w-3.5 text-cyan-400" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 3: Captions & Copy */}
+          {activeOutputTab === 'captions' && result && (
+            <div className="space-y-4">
+              {platformPacks.map((pack, idx) => {
+                const captionOnly = `${pack.hook}\n\n${pack.body}\n\n${pack.cta}`;
+                return (
+                  <div
+                    key={idx}
+                    className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-5 dark:border-slate-800/90 dark:bg-[#0A101F]/85"
+                  >
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        <PlatformIcon platform={pack.platform} size={14} />
+                        <span>
+                          {pack.platform} · {pack.format} Caption
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(`cap-${idx}`, captionOnly)}
+                        className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        {copiedKey === `cap-${idx}` ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-cyan-400" />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            <span>Copy Caption</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+                      {captionOnly}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Tab 4: Scripts & Storyboard */}
+          {activeOutputTab === 'scripts' && result && (
+            <div className="space-y-6">
+              {storyboard.length > 0 && (
+                <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        Interactive Video Script & Pacing Timeline
+                      </h4>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        Preview scene-by-scene rhythm or click any scene block to inspect spoken voiceover cues
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsPlayingPacing((p) => !p)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200 dark:hover:border-cyan-400/40 whitespace-nowrap"
+                    >
+                      {isPlayingPacing ? (
+                        <>
+                          <Pause className="h-3.5 w-3.5 text-cyan-500" />
+                          <span>Pause Pacing</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="h-3.5 w-3.5 text-cyan-500" />
+                          <span>Preview Pacing</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4 md:grid-cols-7">
+                    {storyboard.map((sc, idx) => {
+                      const isActive = idx === activeSceneIdx;
+                      return (
+                        <button
+                          key={sc.sceneNumber}
+                          type="button"
+                          onClick={() => {
+                            setIsPlayingPacing(false);
+                            setActiveSceneIdx(idx);
+                          }}
+                          className={`relative overflow-hidden rounded-lg border p-3 text-left transition-colors ${
+                            isActive
+                              ? 'border-cyan-500 bg-cyan-50/70 dark:border-cyan-400/60 dark:bg-cyan-500/10'
+                              : 'border-slate-200 bg-slate-50/50 hover:bg-slate-100 dark:border-slate-800 dark:bg-[#0D1528]/60 dark:hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              S{String(sc.sceneNumber).padStart(2, '0')}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">{sc.duration}</span>
+                          </div>
+                          <p className="mt-1 truncate text-xs text-slate-700 dark:text-slate-300">
+                            {sc.onScreenText || sc.cameraAngle}
+                          </p>
+                          {isActive && (
+                            <motion.div
+                              layoutId="storyboard-active-bar"
+                              className="absolute right-0 bottom-0 left-0 h-0.5 bg-cyan-500 dark:bg-cyan-400"
+                            />
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {activeScene && (
+                    <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 text-xs sm:grid-cols-3 dark:border-slate-800/80">
+                      <div>
+                        <span className="font-medium text-slate-500 dark:text-slate-400">
+                          Visual & Camera ({activeScene.duration})
+                        </span>
+                        <p className="mt-1 text-sm text-slate-900 dark:text-slate-100">
+                          {activeScene.visualDescription}
+                        </p>
+                        <p className="mt-0.5 text-slate-500 dark:text-slate-400">
+                          {activeScene.cameraAngle} · {activeScene.movement}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="font-medium text-slate-500 dark:text-slate-400">
+                          On-Screen Text & Transition
+                        </span>
+                        <p className="mt-1 text-sm font-medium text-cyan-700 dark:text-cyan-300">
+                          {activeScene.onScreenText}
+                        </p>
+                        <p className="mt-0.5 text-slate-500 dark:text-slate-400">
+                          Transition: {activeScene.transition}
+                        </p>
+                      </div>
+                      <div>
+                        <span className="font-medium text-slate-500 dark:text-slate-400">
+                          Spoken Voiceover
+                        </span>
+                        <p className="mt-1 text-sm leading-relaxed text-slate-800 dark:text-slate-200">
+                          {activeScene.voiceover}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="overflow-x-auto rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                <table className="w-full text-left text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-[#060A15] dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3 whitespace-nowrap">Scene</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Duration</th>
+                      <th className="px-4 py-3">Visual & Camera Direction</th>
+                      <th className="px-4 py-3">On-Screen Text</th>
+                      <th className="px-4 py-3">Spoken Script / Voiceover</th>
+                      <th className="px-4 py-3 whitespace-nowrap">Transition</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {storyboard.map((sc, idx) => (
+                      <tr
+                        key={sc.sceneNumber}
+                        onClick={() => {
+                          setIsPlayingPacing(false);
+                          setActiveSceneIdx(idx);
+                        }}
+                        className={`cursor-pointer align-top transition-colors ${
+                          idx === activeSceneIdx
+                            ? 'bg-cyan-50/50 dark:bg-cyan-500/10'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="px-4 py-3.5 font-mono text-xs font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                          {String(sc.sceneNumber).padStart(2, '0')}
+                        </td>
+                        <td className="px-4 py-3.5 font-mono text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                          {sc.duration}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                          <p className="font-medium text-slate-900 dark:text-slate-100">
+                            {sc.visualDescription}
+                          </p>
+                          <p className="mt-1 text-slate-500 dark:text-slate-400">
+                            {sc.cameraAngle} · {sc.movement}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                          {sc.onScreenText}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                          {sc.voiceover}
+                        </td>
+                        <td className="px-4 py-3.5 text-xs text-slate-500 dark:text-slate-400">
+                          {sc.transition}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+                <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-5 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                  <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    B-Roll Shot List
+                  </h4>
+                  <ul className="mt-3 list-disc space-y-1.5 pl-4 text-sm text-slate-700 dark:text-slate-300">
+                    {bRollSuggestions.map((b, i) => (
+                      <li key={i}>{b}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-5 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                  <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Editing & Pacing Notes
+                  </h4>
+                  <ul className="mt-3 list-disc space-y-1.5 pl-4 text-sm text-slate-700 dark:text-slate-300">
+                    {editingInstructions.map((ed, i) => (
+                      <li key={i}>{ed}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 5: Hashtags & Social SEO */}
+          {activeOutputTab === 'hashtags' && result && (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div className="space-y-4 lg:col-span-6">
+                <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 space-y-4 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                  <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Platform Hashtag Sets
+                  </h4>
+                  {platformPacks.map((pack, idx) => {
+                    const tags = (pack.hashtags || []).join(' ');
+                    return (
+                      <div key={idx} className="border-b border-slate-100 pb-3 last:border-0 dark:border-slate-800">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                            <PlatformIcon platform={pack.platform} size={13} />
+                            {pack.platform}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(`tags-${idx}`, tags)}
+                            className="text-xs text-cyan-700 hover:underline dark:text-cyan-300"
+                          >
+                            {copiedKey === `tags-${idx}` ? 'Copied' : 'Copy Tags'}
+                          </button>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-cyan-700 dark:text-cyan-300">
+                          {tags || 'No hashtags returned'}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="lg:col-span-6">
+                <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 space-y-4 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                  <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Social SEO & Discovery Pack
+                  </h4>
+                  <div>
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Search Intent
+                    </span>
+                    <p className="mt-0.5 text-sm text-slate-800 dark:text-slate-200">
+                      {result.seoStrategy?.searchIntent || '-'}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Primary Keywords
+                    </span>
+                    <p className="mt-1 text-sm text-slate-800 dark:text-slate-200">
+                      {(result.seoStrategy?.primaryKeywords || []).join(' · ')}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      SEO-Friendly Titles
+                    </span>
+                    <ul className="mt-1.5 list-disc space-y-1 pl-4 text-sm text-slate-700 dark:text-slate-300">
+                      {(result.seoStrategy?.titles || []).map((t, i) => (
+                        <li key={i}>{t}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div>
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                      Optimized Description
+                    </span>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                      {result.seoStrategy?.metaDescription || '-'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Tab 6: Saved Drafts Library */}
+          {activeOutputTab === 'saved' && (
+            <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+              <div className="flex items-center justify-between gap-2 pb-4 border-b border-slate-100 dark:border-slate-800">
+                <div>
+                  <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Saved Studio Drafts ({savedDrafts.length})
+                  </h4>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    {brand ? `Isolated to ${brand.name}` : 'Unassigned workspace drafts'} — click Load to edit copy, hooks, or visuals.
+                  </p>
+                </div>
+              </div>
+
+              {savedDrafts.length === 0 ? (
+                <p className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
+                  No saved drafts yet. Generate a content pack above and click Save Draft.
+                </p>
+              ) : (
+                <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  {savedDrafts.map((draft) => (
+                    <div
+                      key={draft.id}
+                      className={`rounded-lg border p-4 transition-colors ${
+                        activeDraftId === draft.id
+                          ? 'border-cyan-500 bg-cyan-50/40 dark:border-cyan-400/50 dark:bg-cyan-500/10'
+                          : 'border-slate-200/80 bg-slate-50/60 dark:border-slate-800 dark:bg-[#0D1528]/70'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {draft.title}
+                          </p>
+                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                            {draft.formatLabel} · {draft.objective}
+                          </p>
+                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                            {draft.platforms.map((p) => (
+                              <span
+                                key={p}
+                                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-[#0A101F] dark:text-slate-300"
+                              >
+                                <PlatformIcon platform={p} size={11} />
+                                {p}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleLoadSavedDraft(draft)}
+                            className="rounded border border-cyan-500/40 bg-cyan-50 px-2.5 py-1 text-xs font-medium text-cyan-800 hover:bg-cyan-100 dark:bg-cyan-500/15 dark:text-cyan-300"
+                          >
+                            Load
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (activeDraftId === draft.id) setActiveDraftId(null);
+                              onDeleteDraft(draft.id);
+                            }}
+                            aria-label={`Delete draft ${draft.title}`}
+                            className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </motion.div>
+      )}
+    </div>
+  );
+};
