@@ -202,7 +202,7 @@ export const BrandKitView: React.FC<BrandKitViewProps> = ({
     if (!file) return;
     try {
       const text = await file.text();
-      setDraft((prev) => (prev ? { ...prev, guidelinesText: text.slice(0, 6000) } : prev));
+      setDraft((prev) => (prev ? { ...prev, guidelinesText: text.slice(0, 4000) } : prev));
     } catch {
       // Ignore read failure
     } finally {
@@ -263,7 +263,7 @@ export const BrandKitView: React.FC<BrandKitViewProps> = ({
             <span>Import Brand Information</span>
             <input
               type="file"
-              accept=".txt,.md,.json"
+              accept=".txt,.md,.markdown,.json,text/plain,text/markdown,application/json"
               onChange={handleImportBrandFile}
               className="sr-only"
             />
@@ -455,7 +455,7 @@ export const BrandKitView: React.FC<BrandKitViewProps> = ({
                 <span>Import Brand Information</span>
                 <input
                   type="file"
-                  accept=".txt,.md,.json"
+                  accept=".txt,.md,.markdown,.json,text/plain,text/markdown,application/json"
                   onChange={handleImportBrandFile}
                   className="sr-only"
                 />
@@ -895,7 +895,7 @@ export const BrandKitView: React.FC<BrandKitViewProps> = ({
                 <span>Import Guidelines (.txt / .md)</span>
                 <input
                   type="file"
-                  accept=".txt,.md,.csv,.json"
+                  accept=".txt,.md,.markdown,.csv,.json,text/plain,text/markdown,text/csv,application/json"
                   onChange={handleGuidelinesImport}
                   className="sr-only"
                 />
@@ -903,11 +903,26 @@ export const BrandKitView: React.FC<BrandKitViewProps> = ({
             </div>
             <textarea
               rows={4}
+              maxLength={4000}
               value={draft.guidelinesText}
-              onChange={(e) => setDraft({ ...draft, guidelinesText: e.target.value })}
+              onChange={(e) =>
+                setDraft({ ...draft, guidelinesText: e.target.value.slice(0, 4000) })
+              }
               placeholder="Paste brand-specific instructions, messaging dos/don'ts, compliance rules, or banned words..."
               className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
             />
+            <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Included verbatim in AI brand context up to 4,000 characters.</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  (draft.guidelinesText || '').length >= 3800
+                    ? 'font-semibold text-amber-600 dark:text-amber-400'
+                    : ''
+                }`}
+              >
+                {(draft.guidelinesText || '').length.toLocaleString()} / 4,000 chars
+              </span>
+            </div>
           </section>
 
           <div className="flex items-center justify-between border-t border-slate-200/80 pt-6 dark:border-slate-800/80">

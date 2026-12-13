@@ -14,6 +14,7 @@ import {
   SaveStatus,
   SocialPlatform,
   StudioDraftRecord,
+  VisualAuditRecord,
   WorkspaceTab,
 } from './types/bloom';
 import {
@@ -34,6 +35,7 @@ import {
   loadSessions,
   loadStudioDrafts,
   loadTheme,
+  loadVisualAudits,
   normalizeBrand,
   saveActiveBrandId,
   saveActiveSessionId,
@@ -48,6 +50,7 @@ import {
   saveSessions,
   saveStudioDrafts,
   saveTheme,
+  saveVisualAudits,
   StoredAnalysisScope,
 } from './utils/storage';
 import { computePlatformStats } from './utils/platformIntel';
@@ -112,6 +115,9 @@ export default function App() {
   const [competitorIntel, setCompetitorIntel] = useState<PlatformCompetitorRecord[]>(() =>
     loadCompetitorIntel(initialScopeId)
   );
+  const [visualAudits, setVisualAudits] = useState<VisualAuditRecord[]>(() =>
+    loadVisualAudits(initialScopeId)
+  );
   const [brandScopes, setBrandScopes] = useState<Record<string, StoredAnalysisScope>>(() =>
     loadBrandScopes(initialScopeId)
   );
@@ -136,7 +142,7 @@ export default function App() {
   }>({ topic: '', platform: null });
   const [calendarPrefill, setCalendarPrefill] = useState<string>('');
 
-  const refreshProviders = useCallback(async () => {
+  const refreshProviders = useCallback(async (): Promise<boolean> => {
     try {
       const data = await safeFetchJson<{ providers?: ProviderSummary[] }>(
         '/api/bloom/providers',
@@ -144,15 +150,69 @@ export default function App() {
         'Failed to load AI providers.'
       );
       if (Array.isArray(data.providers)) {
-        setProviders(data.providers);
+        const list = data.providers;
+        setProviders(list);
+
+        setAiConfig((prev) => {
+          const matched = list.find((p) => p.id === prev.providerId);
+          const isMatchedUsable =
+            Boolean(matched) &&
+            matched!.status !== 'unavailable' &&
+            (!matched!.requiresKey || matched!.keyConfigured);
+
+          if (!isMatchedUsable) {
+            const firstReady =
+              list.find(
+                (p) =>
+                  p.id === 'gemini_default' && p.status === 'connected'
+              ) ||
+              list.find(
+                (p) =>
+                  p.status === 'connected' && (!p.requiresKey || p.keyConfigured)
+              );
+            if (firstReady) {
+              return {
+                ...prev,
+                providerId: firstReady.id,
+                modelId: firstReady.defaultModelId || firstReady.models[0]?.id || prev.modelId,
+              };
+            }
+          } else if (
+            matched &&
+            !matched.allowCustomModelId &&
+            matched.models.length > 0 &&
+            !matched.models.some((m) => m.id === prev.modelId)
+          ) {
+            return {
+              ...prev,
+              modelId: matched.defaultModelId || matched.models[0].id,
+            };
+          }
+
+          return prev;
+        });
+        return true;
       }
+      return false;
     } catch {
-      // Ignore transient load error on background refresh
+      return false;
     }
   }, []);
 
   useEffect(() => {
-    refreshProviders();
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    refreshProviders().then((ok) => {
+      if (!ok && !cancelled) {
+        retryTimer = window.setTimeout(() => {
+          if (!cancelled) refreshProviders();
+        }, 2000);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, [refreshProviders]);
 
   useEffect(() => {
@@ -212,6 +272,10 @@ export default function App() {
   useEffect(() => {
     saveCompetitorIntel(competitorIntel);
   }, [competitorIntel]);
+
+  useEffect(() => {
+    saveVisualAudits(visualAudits);
+  }, [visualAudits]);
 
   useEffect(() => {
     saveAiConfig(aiConfig);
@@ -332,6 +396,11 @@ export default function App() {
     [competitorIntel, effectiveScopeId]
   );
 
+  const scopedVisualAudits = useMemo(
+    () => visualAudits.filter((v) => v.brandId === effectiveScopeId),
+    [visualAudits, effectiveScopeId]
+  );
+
   // Guarantee the active scope always has at least one session
   useEffect(() => {
     if (scopedSessions.length === 0) {
@@ -428,8 +497,36 @@ export default function App() {
 
   const handleLaunchCommand = (
     prompt: string,
-    opts: { postCards: boolean; grounding: boolean; platforms: SocialPlatform[] }
+    opts: {
+      postCards: boolean;
+      grounding: boolean;
+      platforms: SocialPlatform[];
+      targetTab?: WorkspaceTab | 'auto';
+    }
   ) => {
+    const target = opts.targetTab && opts.targetTab !== 'auto' ? opts.targetTab : 'copilot';
+    if (target === 'studio') {
+      setStudioPrefill({
+        topic: prompt,
+        platform: opts.platforms.length === 1 ? opts.platforms[0] : null,
+      });
+      setActiveTab('studio');
+      return;
+    }
+    if (target === 'calendar') {
+      setCalendarPrefill(prompt);
+      setActiveTab('calendar');
+      return;
+    }
+    if (target === 'platforms' || target === 'analytics' || target === 'visual' || target === 'brand') {
+      if (target === 'platforms' && opts.platforms.length === 1) {
+        setFocusedPlatform(opts.platforms[0]);
+        setPlatformIntelMode('individual');
+      }
+      setActiveTab(target);
+      return;
+    }
+
     const fresh = createInitialSession(effectiveScopeId, activeBrandNameSafe, {
       modelLabel: activeModelLabel,
       platforms: opts.platforms,
@@ -527,6 +624,7 @@ export default function App() {
     setStudioDrafts((prev) => prev.filter((d) => d.brandId !== id));
     setPostAnalyses((prev) => prev.filter((p) => p.brandId !== id));
     setCompetitorIntel((prev) => prev.filter((c) => c.brandId !== id));
+    setVisualAudits((prev) => prev.filter((v) => v.brandId !== id));
     setBrandScopes((prev) => {
       const next = { ...prev };
       delete next[id];
@@ -620,8 +718,13 @@ export default function App() {
                       calendars={scopedCalendars}
                       reports={scopedReports}
                       studioDrafts={scopedDrafts}
+                      visualAudits={scopedVisualAudits}
                       onNavigateTab={setActiveTab}
                       onSelectSession={setActiveSessionId}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       onLaunchCommand={handleLaunchCommand}
                     />
                   )}
@@ -709,7 +812,16 @@ export default function App() {
                     <VisualAuditView
                       key={effectiveScopeId}
                       brand={activeBrand}
+                      scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      audits={scopedVisualAudits}
+                      onSaveAudit={(rec) =>
+                        setVisualAudits((prev) => [{ ...rec, brandId: effectiveScopeId }, ...prev])
+                      }
+                      onDeleteAudit={(id) =>
+                        setVisualAudits((prev) => prev.filter((v) => v.id !== id))
+                      }
+                      onSendToStudio={handleSendToStudio}
                     />
                   )}
 
@@ -719,6 +831,7 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      analyticsContext={latestAnalyticsContext}
                       savedDrafts={scopedDrafts}
                       onSaveDraft={(draft) =>
                         setStudioDrafts((prev) => [{ ...draft, brandId: effectiveScopeId }, ...prev])
@@ -733,6 +846,7 @@ export default function App() {
                       }
                       prefillTopic={studioPrefill.topic}
                       prefillPlatform={studioPrefill.platform}
+                      onSendToCalendar={handleSendToCalendar}
                     />
                   )}
 
@@ -764,6 +878,7 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      onUpdateAiConfig={setAiConfig}
                       reports={scopedReports}
                       labState={analyticsLabPrefs[effectiveScopeId]}
                       onUpdateLabState={(next) =>
@@ -813,7 +928,9 @@ export default function App() {
         providers={providers}
         aiConfig={aiConfig}
         onUpdateConfig={setAiConfig}
-        onRefreshProviders={refreshProviders}
+        onRefreshProviders={async () => {
+          await refreshProviders();
+        }}
       />
     </div>
   );

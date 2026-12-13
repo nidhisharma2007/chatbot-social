@@ -41,13 +41,18 @@ import {
   ProviderSummary,
   SocialPlatform,
 } from '../types/bloom';
-import { fileToAttachment, formatFileSize } from '../utils/fileHelpers';
+import {
+  COPILOT_FILE_ACCEPT,
+  fileToAttachment,
+  formatFileSize,
+} from '../utils/fileHelpers';
 import {
   extractSseEvents,
   readResponseError,
   SafeApiError,
   safeFetchJson,
 } from '../utils/safeApi';
+import { copyTextToClipboard } from '../utils/clipboard';
 
 export interface PendingCoPilotLaunch {
   prompt: string;
@@ -170,12 +175,10 @@ const CoPilotMessageCard = React.memo<CoPilotMessageCardProps>(
     const isUser = msg.role === 'user';
 
     const handleLocalCopy = async (key: string, text: string) => {
-      try {
-        await navigator.clipboard.writeText(text);
+      const ok = await copyTextToClipboard(text);
+      if (ok) {
         setCopiedKey(key);
         setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-      } catch {
-        // Ignore clipboard permission errors
       }
     };
 
@@ -249,7 +252,7 @@ const CoPilotMessageCard = React.memo<CoPilotMessageCardProps>(
           {msg.attachments && msg.attachments.length > 0 && (
             <div className="mb-3 flex flex-wrap gap-2.5">
               {msg.attachments.map((att, idx) =>
-                att.previewUrl ? (
+                att.kind === 'image' && att.previewUrl ? (
                   <img
                     key={idx}
                     src={att.previewUrl}
@@ -257,12 +260,24 @@ const CoPilotMessageCard = React.memo<CoPilotMessageCardProps>(
                     referrerPolicy="no-referrer"
                     className="h-24 w-24 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
                   />
+                ) : att.kind === 'audio' && att.previewUrl ? (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#0D1426] dark:text-slate-300"
+                  >
+                    <Mic className="h-3.5 w-3.5 shrink-0 text-cyan-500" />
+                    <audio controls src={att.previewUrl} className="h-7 max-w-[200px]" />
+                  </div>
                 ) : (
                   <div
                     key={idx}
                     className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-[#0D1426] dark:text-slate-300"
                   >
-                    <FileText className="h-3.5 w-3.5 text-cyan-500" />
+                    {att.kind === 'audio' ? (
+                      <Mic className="h-3.5 w-3.5 text-cyan-500" />
+                    ) : (
+                      <FileText className="h-3.5 w-3.5 text-cyan-500" />
+                    )}
                     <span className="max-w-[180px] truncate">{att.name}</span>
                   </div>
                 )
@@ -346,23 +361,44 @@ const CoPilotMessageCard = React.memo<CoPilotMessageCardProps>(
           {/* Grounding Sources */}
           {msg.sources && msg.sources.length > 0 && (
             <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-800">
-              <p className="mb-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-                Web Research Sources
+              <p className="mb-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                Live Web Research Sources ({msg.sources.length})
               </p>
-              <ul className="space-y-1 text-xs">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {msg.sources.map((src, i) => (
-                  <li key={i} className="truncate">
-                    <a
-                      href={src.uri}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-cyan-700 underline-offset-2 hover:underline dark:text-cyan-300"
-                    >
+                  <a
+                    key={i}
+                    href={src.uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="block rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 text-xs transition-colors hover:border-cyan-500/50 dark:border-slate-800 dark:bg-[#0D1426]/80 dark:hover:border-cyan-400/40"
+                  >
+                    <p className="truncate font-medium text-cyan-700 dark:text-cyan-300">
                       {src.title}
-                    </a>
-                  </li>
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      {src.domain && <span>{src.domain}</span>}
+                      {src.publishedDate && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Published {src.publishedDate}</span>
+                        </>
+                      )}
+                      {src.retrievedAt && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Retrieved {new Date(src.retrievedAt).toLocaleDateString()}</span>
+                        </>
+                      )}
+                    </div>
+                    {src.snippet && (
+                      <p className="mt-1 line-clamp-2 text-[11px] text-slate-600 dark:text-slate-400">
+                        {src.snippet}
+                      </p>
+                    )}
+                  </a>
                 ))}
-              </ul>
+              </div>
             </div>
           )}
 
@@ -449,16 +485,20 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [failedAttempt, setFailedAttempt] = useState<FailedAttemptState | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [justCompleted, setJustCompleted] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordingTimerRef = useRef<number | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const consumedNonceRef = useRef<number>(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeRequestSeqRef = useRef<number>(0);
+  const recordingScopeTokenRef = useRef<number>(0);
   const streamBufferRef = useRef<string>('');
   const rafFlushRef = useRef<number | null>(null);
 
@@ -478,13 +518,30 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     onCoreStateChange?.(coreState);
   }, [coreState, onCoreStateChange]);
 
-  // Cancel active stream cleanly whenever user switches brands/scope or chat sessions
+  // Cancel active stream & voice recording cleanly and sync scope/platform state when switching brands or sessions
   useEffect(() => {
     activeRequestSeqRef.current += 1;
+    recordingScopeTokenRef.current += 1;
     if (rafFlushRef.current !== null) {
       cancelAnimationFrame(rafFlushRef.current);
       rafFlushRef.current = null;
     }
+    if (recordingTimerRef.current !== null) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // Ignore stop error on session switch
+      }
+    }
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    mediaStreamRef.current = null;
+    setIsRecording(false);
+    setRecordingSeconds(0);
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     streamBufferRef.current = '';
@@ -494,7 +551,27 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     setErrorMsg('');
     setFailedAttempt(null);
     setFallbackNotice('');
+    setJustCompleted(false);
+    setAttachments([]);
+    if (!pendingLaunch || pendingLaunch.nonce === consumedNonceRef.current) {
+      setInput('');
+    }
+    const nextMode: AnalysisMode = session.analysisMode || 'cross';
+    const nextPlatforms: SocialPlatform[] =
+      session.platforms && session.platforms.length > 0
+        ? session.platforms
+        : brand?.preferredPlatforms && brand.preferredPlatforms.length > 0
+        ? brand.preferredPlatforms
+        : ['Instagram', 'TikTok'];
+    setAnalysisMode(nextMode);
+    setSelectedPlatforms(nextPlatforms);
+    setFocusedPlatform(nextPlatforms[0] || 'Instagram');
   }, [session.id, scopeId]);
+
+  useEffect(() => {
+    setCompareBrandIds([]);
+    setCompareOpen(false);
+  }, [scopeId]);
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -508,9 +585,22 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
   useEffect(() => {
     return () => {
       activeRequestSeqRef.current += 1;
+      recordingScopeTokenRef.current += 1;
       if (rafFlushRef.current !== null) {
         cancelAnimationFrame(rafFlushRef.current);
       }
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // Ignore stop error on unmount
+        }
+      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
       abortControllerRef.current?.abort();
     };
   }, []);
@@ -555,6 +645,99 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     return `${p?.name || providerId} · ${m?.name || modelId}`;
   };
 
+  const buildConnectedFallbackCandidates = (
+    excludeProvider: AiProviderId,
+    excludeModel: string
+  ): FallbackCandidate[] => {
+    const candidates: FallbackCandidate[] = [];
+    for (const p of providers) {
+      if (p.status !== 'connected') continue;
+      if (p.requiresKey && !p.keyConfigured) continue;
+      const candidateModel =
+        p.models.find((m) => !m.isPaid && !(p.id === excludeProvider && m.id === excludeModel)) ||
+        p.models.find((m) => !(p.id === excludeProvider && m.id === excludeModel));
+      if (!candidateModel) continue;
+      candidates.push({
+        providerId: p.id,
+        providerName: p.name,
+        modelId: candidateModel.id,
+        modelName: candidateModel.name,
+        tier: candidateModel.tier,
+      });
+      if (candidates.length >= 3) break;
+    }
+    return candidates;
+  };
+
+  const activeProviderSummary = useMemo(
+    () => providers.find((p) => p.id === aiConfig.providerId) || null,
+    [providers, aiConfig.providerId]
+  );
+
+  const activeModelSummary = useMemo(
+    () => activeProviderSummary?.models.find((m) => m.id === aiConfig.modelId) || null,
+    [activeProviderSummary, aiConfig.modelId]
+  );
+
+  const connectedGeminiConfig = useMemo<AiSelectionConfig | null>(() => {
+    const geminiProvider = providers.find(
+      (p) =>
+        (p.id === 'gemini_custom' || p.id === 'gemini_default') &&
+        p.status === 'connected' &&
+        (!p.requiresKey || p.keyConfigured)
+    );
+    if (!geminiProvider) return null;
+    const defaultModel =
+      geminiProvider.models.find((m) => m.id === geminiProvider.defaultModelId) ||
+      geminiProvider.models[0];
+    if (!defaultModel) return null;
+    return {
+      ...aiConfig,
+      providerId: geminiProvider.id,
+      modelId: defaultModel.id,
+    };
+  }, [providers, aiConfig]);
+
+  const connectedVisionConfig = useMemo<AiSelectionConfig | null>(() => {
+    if (connectedGeminiConfig) return connectedGeminiConfig;
+    for (const p of providers) {
+      if (p.status !== 'connected' || (p.requiresKey && !p.keyConfigured)) continue;
+      const visionModel = p.models.find((m) => m.supportsVision && !m.isPaid) || p.models.find((m) => m.supportsVision);
+      if (visionModel) {
+        return {
+          ...aiConfig,
+          providerId: p.id,
+          modelId: visionModel.id,
+        };
+      }
+    }
+    return null;
+  }, [providers, aiConfig, connectedGeminiConfig]);
+
+  const hasAnyConnectedProvider = useMemo(
+    () => providers.some((p) => p.status === 'connected' && (!p.requiresKey || p.keyConfigured)),
+    [providers]
+  );
+
+  const isGeminiActive =
+    aiConfig.providerId === 'gemini_default' ||
+    aiConfig.providerId === 'gemini_custom' ||
+    activeProviderSummary?.apiFormat === 'gemini';
+  const hasBinaryMediaAttachments = attachments.some(
+    (a) =>
+      a.kind === 'audio' ||
+      a.kind === 'video' ||
+      a.mimeType === 'application/pdf' ||
+      (a.kind === 'document' && Boolean(a.base64Data))
+  );
+  const hasImageAttachments = attachments.some((a) => a.kind === 'image');
+  const activeSupportsVision = activeModelSummary ? activeModelSummary.supportsVision : isGeminiActive;
+  const totalBinaryPayloadBytes = attachments.reduce(
+    (sum, a) => sum + (a.base64Data ? a.size : 0),
+    0
+  );
+  const exceedsSafeBinaryPayload = totalBinaryPayloadBytes > 14 * 1024 * 1024;
+
   const togglePlatform = (platform: SocialPlatform) => {
     if (analysisMode === 'individual') {
       setFocusedPlatform(platform);
@@ -588,42 +771,159 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
 
   const toggleVoiceNote = async () => {
     if (isRecording && mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+        recordingTimerRef.current = null;
+      }
+      if (mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
       setIsRecording(false);
       return;
     }
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorMsg('Microphone recording is not supported in this browser.');
+    if (!window.isSecureContext) {
+      setErrorMsg(
+        'Live voice recording requires an HTTPS connection. Open the deployed HTTPS URL or upload an audio file (.mp3, .wav, .m4a, .webm) instead.'
+      );
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setErrorMsg(
+        'Voice recording is not supported in this browser or embed. You can upload an audio file (.mp3, .wav, .m4a, .webm) instead.'
+      );
       return;
     }
 
     try {
       setErrorMsg('');
+      if (navigator.permissions?.query) {
+        try {
+          const perm = await navigator.permissions.query({ name: 'microphone' as PermissionName });
+          if (perm.state === 'denied') {
+            setErrorMsg(
+              'Microphone access is blocked for this site. Enable microphone permission in your browser site settings (lock icon) or upload an audio file instead.'
+            );
+            return;
+          }
+        } catch {
+          // Permissions API for 'microphone' is unsupported in some browsers/iframes; fall through to getUserMedia
+        }
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      const recToken = recordingScopeTokenRef.current;
+      mediaStreamRef.current = stream;
+
+      const preferredMimeTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
+      const supportedMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? preferredMimeTypes.find((type) => MediaRecorder.isTypeSupported(type))
+          : undefined;
+
+      let recorder: MediaRecorder;
+      if (supportedMime) {
+        try {
+          recorder = new MediaRecorder(stream, { mimeType: supportedMime });
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
+      } else {
+        recorder = new MediaRecorder(stream);
+      }
+
       audioChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+        if (recordingScopeTokenRef.current !== recToken) return;
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.onerror = () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setIsRecording(false);
+        setRecordingSeconds(0);
+        if (recordingScopeTokenRef.current !== recToken) return;
+        setErrorMsg('Voice recording encountered a browser audio error. Please try again or upload an audio file.');
       };
       recorder.onstop = async () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
-        const file = new File([blob], `voice-note-${Date.now()}.webm`, {
-          type: blob.type,
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setIsRecording(false);
+        setRecordingSeconds(0);
+        if (recordingScopeTokenRef.current !== recToken) return;
+
+        const rawMime = recorder.mimeType || supportedMime || 'audio/webm';
+        const baseMime = rawMime.split(';')[0].trim().toLowerCase() || 'audio/webm';
+        const cleanMime = baseMime.startsWith('video/')
+          ? baseMime.replace(/^video\//, 'audio/')
+          : baseMime;
+        const blob = new Blob(audioChunksRef.current, { type: cleanMime });
+        if (blob.size === 0) {
+          setErrorMsg('No audio was captured. Hold/record for at least 1 second and verify your microphone input.');
+          return;
+        }
+        const ext = cleanMime.includes('mp4')
+          ? 'm4a'
+          : cleanMime.includes('ogg')
+          ? 'ogg'
+          : cleanMime.includes('wav')
+          ? 'wav'
+          : 'webm';
+        const file = new File([blob], `voice-note-${Date.now()}.${ext}`, {
+          type: cleanMime,
         });
         try {
           const att = await fileToAttachment(file);
+          if (recordingScopeTokenRef.current !== recToken) return;
           setAttachments((prev) => [...prev, att]);
         } catch (err) {
+          if (recordingScopeTokenRef.current !== recToken) return;
           setErrorMsg(err instanceof Error ? err.message : 'Failed to attach voice note.');
         }
       };
+
       mediaRecorderRef.current = recorder;
-      recorder.start();
+      setRecordingSeconds(0);
+      recorder.start(250);
       setIsRecording(true);
-    } catch {
-      setErrorMsg('Microphone access was denied. You can still type or upload audio files.');
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      const errName = err instanceof DOMException ? err.name : '';
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setErrorMsg('No microphone device was detected. Connect a microphone or upload an audio file instead.');
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setErrorMsg('Your microphone is currently busy in another app or tab.');
+      } else if (errName === 'SecurityError') {
+        setErrorMsg(
+          'Microphone capture is blocked by this embedded frame or security policy. Open the app in a dedicated HTTPS tab or upload an audio file instead.'
+        );
+      } else if (errName === 'AbortError') {
+        setErrorMsg('Microphone initialization was interrupted. Please try again or upload an audio file.');
+      } else {
+        setErrorMsg(
+          'Microphone permission was denied or blocked. Allow microphone access in your browser site settings and reload, or attach an audio file (.mp3, .wav, .m4a, .webm).'
+        );
+      }
     }
   };
 
@@ -645,6 +945,8 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     forcePostCards?: boolean,
     overrideOptions?: {
       platforms?: SocialPlatform[];
+      analysisMode?: AnalysisMode;
+      focusedPlatform?: SocialPlatform;
       grounding?: boolean;
       aiConfigOverride?: AiSelectionConfig;
       retrySnapshot?: FailedAttemptState;
@@ -656,13 +958,19 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
 
     if ((!textToSend && currentAttachments.length === 0) || isStreaming) return;
 
-    const activeAnalysisMode = retrySnap ? retrySnap.retryAnalysisMode : analysisMode;
-    const activeFocusedPlatform = retrySnap ? retrySnap.retryFocusedPlatform : focusedPlatform;
+    const activeAnalysisMode = retrySnap
+      ? retrySnap.retryAnalysisMode
+      : overrideOptions?.analysisMode ?? analysisMode;
+    const activeFocusedPlatform = retrySnap
+      ? retrySnap.retryFocusedPlatform
+      : overrideOptions?.focusedPlatform ?? focusedPlatform;
     const activePlatforms = retrySnap
       ? retrySnap.retryPlatforms
+      : overrideOptions?.platforms
+      ? overrideOptions.platforms
       : activeAnalysisMode === 'individual'
       ? [activeFocusedPlatform]
-      : overrideOptions?.platforms ?? selectedPlatforms;
+      : selectedPlatforms;
     const activeGrounding = retrySnap
       ? retrySnap.retryGrounding
       : overrideOptions?.grounding ?? useSearchGrounding;
@@ -755,6 +1063,12 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
                 focusedPlatform: activeAnalysisMode === 'individual' ? activeFocusedPlatform : '',
                 includeVisuals: true,
                 brand,
+                analyticsContext,
+                recentMessages: updatedWithUser.messages
+                  .slice(0, -1)
+                  .filter((m) => !m.id.startsWith('msg-intro-'))
+                  .slice(-4)
+                  .map((m) => ({ role: m.role, content: m.content })),
                 aiConfig: effectiveAiConfig,
               }),
             },
@@ -983,6 +1297,22 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
         });
         setJustCompleted(true);
         setTimeout(() => setJustCompleted(false), 1800);
+      } else {
+        const emptyMsg =
+          'The AI model finished without generating a text response. Please retry or switch to another connected model.';
+        setFailedAttempt({
+          message: emptyMsg,
+          candidates: buildConnectedFallbackCandidates(actualProvider, actualModel),
+          retryText: textToSend,
+          retryPostCards: effectivePostCards,
+          retryAttachments: currentAttachments,
+          retryPlatforms: activePlatforms,
+          retryAnalysisMode: activeAnalysisMode,
+          retryFocusedPlatform: activeFocusedPlatform,
+          retryGrounding: activeGrounding,
+          baseSession: updatedWithUser,
+        });
+        setErrorMsg(emptyMsg);
       }
     } catch (err) {
       if (requestSeq !== activeRequestSeqRef.current) return;
@@ -1023,14 +1353,21 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
   useEffect(() => {
     if (!pendingLaunch || pendingLaunch.nonce === consumedNonceRef.current) return;
     consumedNonceRef.current = pendingLaunch.nonce;
+    const launchPlatforms =
+      pendingLaunch.platforms.length > 0 ? pendingLaunch.platforms : selectedPlatforms;
+    const nextMode: AnalysisMode = launchPlatforms.length === 1 ? 'individual' : 'cross';
     setPostCardsMode(pendingLaunch.postCards);
     setUseSearchGrounding(pendingLaunch.grounding);
-    if (pendingLaunch.platforms.length > 0) {
-      setSelectedPlatforms(pendingLaunch.platforms);
+    setAnalysisMode(nextMode);
+    if (launchPlatforms.length > 0) {
+      setSelectedPlatforms(launchPlatforms);
+      setFocusedPlatform(launchPlatforms[0]);
     }
     onConsumePendingLaunch?.();
     sendMessage(pendingLaunch.prompt, pendingLaunch.postCards, {
-      platforms: pendingLaunch.platforms,
+      platforms: launchPlatforms,
+      analysisMode: nextMode,
+      focusedPlatform: launchPlatforms[0] || focusedPlatform,
       grounding: pendingLaunch.grounding,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1240,26 +1577,34 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
                       </button>
                     </div>
                     <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
-                      Brands stay 100% isolated unless checked here for side-by-side comparison:
+                      Compare up to 4 brands total ({1 + compareBrandIds.length}/4 selected). Brands stay isolated unless checked:
                     </p>
                     <div className="mt-2 space-y-1.5 max-h-48 overflow-y-auto">
                       {allBrands
                         .filter((b) => b.id !== brand.id)
                         .map((other) => {
                           const checked = compareBrandIds.includes(other.id);
+                          const atLimit = !checked && compareBrandIds.length >= 3;
                           return (
                             <label
                               key={other.id}
-                              className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                              className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
+                                atLimit
+                                  ? 'cursor-not-allowed opacity-50'
+                                  : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                              }`}
                             >
                               <input
                                 type="checkbox"
                                 checked={checked}
+                                disabled={atLimit}
                                 onChange={() =>
                                   setCompareBrandIds((prev) =>
                                     prev.includes(other.id)
                                       ? prev.filter((id) => id !== other.id)
-                                      : [...prev, other.id]
+                                      : prev.length < 3
+                                      ? [...prev, other.id]
+                                      : prev
                                   )
                                 }
                                 className="rounded border-slate-300 text-cyan-600 focus:ring-cyan-500"
@@ -1541,6 +1886,128 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
       {/* Multimodal Composer */}
       <div className="border-t border-slate-200/80 bg-white/85 backdrop-blur-xl px-4 py-3.5 sm:px-6 dark:border-slate-800/80 dark:bg-[#080D1A]/85">
         <div className="mx-auto max-w-5xl">
+          {providers.length > 0 && !hasAnyConnectedProvider && (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
+              <span>
+                No AI provider is connected yet. Connect a free or custom API key (or configure <code className="font-mono">GEMINI_API_KEY</code> on the server) to enable chat responses.
+              </span>
+              <button
+                type="button"
+                onClick={onOpenProviders}
+                className="rounded-md bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
+              >
+                Open AI Providers
+              </button>
+            </div>
+          )}
+
+          {useSearchGrounding && !isGeminiActive && (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-300/80 bg-violet-50/90 px-3 py-2 text-xs text-violet-900 dark:border-violet-500/35 dark:bg-violet-950/35 dark:text-violet-200">
+              <span>
+                Live Web Grounding only runs on Gemini models. Responses on {activeProviderSummary?.name || aiConfig.providerId} will not include live web citations.
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {connectedGeminiConfig && (
+                  <button
+                    type="button"
+                    onClick={() => onUpdateAiConfig(connectedGeminiConfig)}
+                    className="rounded-md bg-violet-600 px-2.5 py-1 font-semibold text-white hover:bg-violet-500"
+                  >
+                    Switch to Gemini
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setUseSearchGrounding(false)}
+                  className="rounded-md border border-violet-300 bg-white px-2.5 py-1 font-medium text-violet-800 hover:bg-violet-100 dark:border-violet-700 dark:bg-[#0E1629] dark:text-violet-200"
+                >
+                  Turn Off
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(hasBinaryMediaAttachments && !isGeminiActive) || (hasImageAttachments && !activeSupportsVision) ? (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-300/80 bg-cyan-50/90 px-3 py-2 text-xs text-cyan-900 dark:border-cyan-500/35 dark:bg-cyan-950/35 dark:text-cyan-200">
+              <span>
+                {hasBinaryMediaAttachments && !isGeminiActive
+                  ? 'Audio, video, and PDF files require a Gemini model for direct analysis.'
+                  : `${activeModelSummary?.name || aiConfig.modelId} does not support image attachments.`}
+              </span>
+              {((hasBinaryMediaAttachments ? connectedGeminiConfig : connectedVisionConfig) || null) ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = hasBinaryMediaAttachments ? connectedGeminiConfig : connectedVisionConfig;
+                    if (target) onUpdateAiConfig(target);
+                  }}
+                  className="rounded-md bg-cyan-600 px-2.5 py-1 font-semibold text-white hover:bg-cyan-500"
+                >
+                  {hasBinaryMediaAttachments ? 'Switch to Gemini' : 'Switch to Vision Model'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenProviders}
+                  className="rounded-md bg-cyan-600 px-2.5 py-1 font-semibold text-white hover:bg-cyan-500"
+                >
+                  Configure Gemini
+                </button>
+              )}
+            </div>
+          ) : null}
+
+          {postCardsMode && attachments.length > 0 && (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-300/80 bg-slate-100/90 px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300">
+              <span>
+                Visual Post Cards only run on text prompts. Sending with attached files will analyze your files in standard chat mode instead.
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAttachments([])}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1629] dark:text-slate-200"
+                >
+                  Clear Files
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPostCardsMode(false)}
+                  className="rounded-md border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#0E1629] dark:text-slate-200"
+                >
+                  Turn Off Visual Cards
+                </button>
+              </div>
+            </div>
+          )}
+
+          {exceedsSafeBinaryPayload && (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
+              <span>
+                Combined media size ({(totalBinaryPayloadBytes / (1024 * 1024)).toFixed(1)} MB) is close to the 20 MB inline upload ceiling after encoding. Split larger video/audio files into separate messages if sending fails.
+              </span>
+            </div>
+          )}
+
+          {isRecording && (
+            <div className="mb-2.5 flex items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 text-xs text-rose-800 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200">
+              <div className="flex items-center gap-2">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                <span className="font-medium">
+                  Recording voice note ({Math.floor(recordingSeconds / 60)}:
+                  {String(recordingSeconds % 60).padStart(2, '0')})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={toggleVoiceNote}
+                className="font-semibold underline underline-offset-2 hover:text-rose-950 dark:hover:text-white"
+              >
+                Stop &amp; Attach
+              </button>
+            </div>
+          )}
+
           {attachments.length > 0 && (
             <div className="mb-2.5 flex flex-wrap gap-2">
               {attachments.map((att) => (
@@ -1548,12 +2015,17 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
                   key={att.id}
                   className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs dark:border-slate-800 dark:bg-[#0E1629]"
                 >
-                  {att.previewUrl ? (
+                  {att.kind === 'image' && att.previewUrl ? (
                     <img
                       src={att.previewUrl}
                       alt={att.name}
                       className="h-6 w-6 rounded object-cover"
                     />
+                  ) : att.kind === 'audio' && att.previewUrl ? (
+                    <>
+                      <Mic className="h-3.5 w-3.5 shrink-0 text-cyan-500" />
+                      <audio controls src={att.previewUrl} className="h-7 max-w-[175px]" />
+                    </>
                   ) : (
                     <FileText className="h-3.5 w-3.5 text-cyan-500" />
                   )}
@@ -1578,14 +2050,14 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
 
           <div className="flex items-end gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2 transition-colors focus-within:border-cyan-500 dark:border-slate-800 dark:bg-[#0B1222]/90 dark:focus-within:border-cyan-400">
             <label
-              title="Attach images, screenshots, PDFs, CSVs, audio, or video"
+              title="Attach images, screenshots, PDFs, CSV/TSV, Markdown, JSON, TXT, audio, or video"
               className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-cyan-300"
             >
               <Paperclip className="h-4 w-4" />
               <input
                 type="file"
                 multiple
-                accept="image/*,video/*,audio/*,.pdf,.csv,.tsv,.txt,.md,.json"
+                accept={COPILOT_FILE_ACCEPT}
                 onChange={handleFileChange}
                 className="sr-only"
               />

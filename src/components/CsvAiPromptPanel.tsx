@@ -23,10 +23,12 @@ import {
   CsvAiChartSpec,
   CsvAiConversationItem,
   CsvAiPromptResponse,
+  FallbackCandidate,
   SocialPlatform,
 } from '../types/bloom';
 import { buildCsvPromptContext } from '../utils/csvAnalytics';
 import { extractSseEvents, readResponseError } from '../utils/safeApi';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { PlatformIcon } from './PlatformIcon';
 
 interface CsvAiPromptPanelProps {
@@ -43,6 +45,7 @@ interface CsvAiPromptPanelProps {
   uploadedButUnselectedPlatforms?: SocialPlatform[];
   onIncludePlatform?: (platform: SocialPlatform) => void;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
   extraContext?: Record<string, unknown>;
   quickPrompts?: string[];
 }
@@ -116,13 +119,13 @@ const ChartCard: React.FC<{ chart: CsvAiChartSpec }> = ({ chart }) => {
           )}
         </div>
         <span
-          className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+          className={`rounded px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
             chart.isEstimate
               ? 'border border-amber-400/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
               : 'border border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
           }`}
         >
-          {chart.isEstimate ? 'AI Estimate' : 'Verified CSV'}
+          {chart.isEstimate ? 'Estimated' : 'Verified / Derived CSV'}
         </span>
       </div>
 
@@ -311,6 +314,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
   uploadedButUnselectedPlatforms = [],
   onIncludePlatform,
   aiConfig,
+  onUpdateAiConfig,
   extraContext,
   quickPrompts = DEFAULT_QUICK_PROMPTS,
 }) => {
@@ -322,12 +326,18 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
   const [loadingStage, setLoadingStage] = useState('Analyzing uploaded CSV data...');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef<number>(0);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const messages = conversationsByScope[scopeKey] || [];
 
   useEffect(() => {
+    requestSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsLoading(false);
     return () => {
+      requestSeqRef.current += 1;
       abortRef.current?.abort();
     };
   }, [scopeKey]);
@@ -386,15 +396,17 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
   );
 
   const handleCancel = () => {
+    requestSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setIsLoading(false);
   };
 
-  const submitPrompt = async (promptOverride?: string) => {
+  const submitPrompt = async (promptOverride?: string, aiConfigOverride?: AiSelectionConfig) => {
     const cleanPrompt = (promptOverride ?? input).trim();
     if (!cleanPrompt || isLoading || rows.length === 0) return;
 
+    const effectiveAiConfig = aiConfigOverride ?? aiConfig;
     const itemId = `csv-ai-${Date.now()}`;
     const newItem: CsvAiConversationItem = {
       id: itemId,
@@ -419,10 +431,12 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
       [scopeKey]: [...(prev[scopeKey] || []), newItem],
     }));
 
+    const requestSeq = ++requestSeqRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
 
     const patchItem = (patch: Partial<CsvAiConversationItem>) => {
+      if (requestSeq !== requestSeqRef.current) return;
       setConversationsByScope((prev) => ({
         ...prev,
         [scopeKey]: (prev[scopeKey] || []).map((it) =>
@@ -445,13 +459,16 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
           brand,
           csvContext: csvPayload,
           history: priorHistory,
-          aiConfig,
+          aiConfig: effectiveAiConfig,
         }),
       });
 
       if (!res.ok) {
         const errObj = await readResponseError(res, 'Unable to analyze uploaded CSV data.');
-        patchItem({ error: errObj.message });
+        patchItem({
+          error: errObj.message,
+          fallbackCandidates: errObj.fallbackCandidates,
+        });
         return;
       }
 
@@ -463,7 +480,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
 
       const decoder = new TextDecoder();
       let buffer = '';
-      let activeModelLabel = aiConfig?.modelId || 'Default Gemini';
+      let activeModelLabel = effectiveAiConfig?.modelId || 'Default Gemini';
       let receivedResult = false;
 
       const processEvent = (ev: Record<string, unknown>) => {
@@ -490,6 +507,9 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
               typeof ev.error === 'string' && ev.error
                 ? ev.error
                 : 'AI prompt analysis failed.',
+            fallbackCandidates: Array.isArray(ev.fallbackCandidates)
+              ? (ev.fallbackCandidates as FallbackCandidate[])
+              : [],
           });
         }
       };
@@ -514,7 +534,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
         }
       }
 
-      if (!receivedResult) {
+      if (requestSeq === requestSeqRef.current && !receivedResult) {
         setConversationsByScope((prev) => ({
           ...prev,
           [scopeKey]: (prev[scopeKey] || []).map((it) =>
@@ -525,6 +545,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
         }));
       }
     } catch (err) {
+      if (requestSeq !== requestSeqRef.current) return;
       if ((err as { name?: string })?.name === 'AbortError') {
         patchItem({ error: 'Analysis cancelled.' });
       } else {
@@ -533,9 +554,11 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
         });
       }
     } finally {
-      abortRef.current = null;
-      setIsLoading(false);
-      setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 80);
+      if (requestSeq === requestSeqRef.current) {
+        abortRef.current = null;
+        setIsLoading(false);
+        setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 80);
+      }
     }
   };
 
@@ -630,10 +653,12 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
                   {item.response && (
                     <button
                       type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(item.response?.answerMarkdown || '').catch(() => {});
-                        setCopiedId(item.id);
-                        setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500);
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(item.response?.answerMarkdown || '');
+                        if (ok) {
+                          setCopiedId(item.id);
+                          setTimeout(() => setCopiedId((prev) => (prev === item.id ? null : prev)), 1500);
+                        }
                       }}
                       className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:border-cyan-500/40 dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-300"
                     >
@@ -662,15 +687,37 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
                     <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{item.error}</span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={isLoading}
-                    onClick={() => submitPrompt(item.prompt)}
-                    className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-[#0D1528] dark:text-rose-300"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>Retry</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => submitPrompt(item.prompt)}
+                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-[#0D1528] dark:text-rose-300"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Retry</span>
+                    </button>
+                    {onUpdateAiConfig &&
+                      item.fallbackCandidates?.slice(0, 2).map((cand) => (
+                        <button
+                          key={`${cand.providerId}-${cand.modelId}`}
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => {
+                            const nextConfig: AiSelectionConfig = {
+                              providerId: cand.providerId,
+                              modelId: cand.modelId,
+                              fallbackMode: aiConfig?.fallbackMode || 'ask',
+                            };
+                            onUpdateAiConfig(nextConfig);
+                            submitPrompt(item.prompt, nextConfig);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md bg-cyan-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 dark:bg-cyan-500 dark:text-slate-950"
+                        >
+                          <span>Use {cand.modelName}</span>
+                        </button>
+                      ))}
+                  </div>
                 </div>
               )}
 
@@ -699,35 +746,43 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
                   {/* Metric Breakdown Cards */}
                   {Array.isArray(item.response.metrics) && item.response.metrics.length > 0 && (
                     <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                      {item.response.metrics.map((m, idx) => (
-                        <div
-                          key={`${m.label}-${idx}`}
-                          className="rounded-lg border border-slate-200/80 bg-slate-50/75 p-3 dark:border-slate-800 dark:bg-[#0D1528]"
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
-                              {m.label}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[9px] font-medium ${
-                                m.status === 'estimate'
-                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                  : 'bg-teal-500/15 text-teal-700 dark:text-teal-300'
-                              }`}
-                            >
-                              {m.status === 'estimate' ? 'Estimate' : 'CSV'}
-                            </span>
-                          </div>
-                          <p className="mt-1 font-mono text-base font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                            {m.value}
-                          </p>
-                          {m.context && (
-                            <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
-                              {m.context}
+                      {item.response.metrics.map((m, idx) => {
+                        const provenance =
+                          m.status === 'estimate'
+                            ? 'ESTIMATED'
+                            : /%|rate|ctr|avg|average|ratio|per\s/i.test(`${m.label} ${m.value} ${m.context || ''}`)
+                            ? 'DERIVED'
+                            : 'VERIFIED';
+                        const badgeClass =
+                          provenance === 'ESTIMATED'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : provenance === 'DERIVED'
+                            ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                            : 'bg-teal-500/15 text-teal-700 dark:text-teal-300';
+                        return (
+                          <div
+                            key={`${m.label}-${idx}`}
+                            className="rounded-lg border border-slate-200/80 bg-slate-50/75 p-3 dark:border-slate-800 dark:bg-[#0D1528]"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                                {m.label}
+                              </span>
+                              <span className={`rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${badgeClass}`}>
+                                {provenance}
+                              </span>
+                            </div>
+                            <p className="mt-1 font-mono text-base font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                              {m.value}
                             </p>
-                          )}
-                        </div>
-                      ))}
+                            {m.context && (
+                              <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                                {m.context}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 

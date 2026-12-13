@@ -1,4 +1,4 @@
-import { AiProviderError } from './aiProviders.js';
+import { AiProviderError } from './aiProviders.ts';
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -27,6 +27,18 @@ function invalidJsonShapeError(context: string): AiProviderError {
   );
 }
 
+function normalizeAuditPillar(raw: unknown, fallbackExplanation: string): { score: number; explanation: string } {
+  if (!isPlainObject(raw)) {
+    return { score: 6, explanation: fallbackExplanation };
+  }
+  const num = Number(raw.score);
+  const clamped = Number.isFinite(num) ? Math.max(1, Math.min(10, Math.round(num * 10) / 10)) : 6;
+  return {
+    score: clamped,
+    explanation: asString(raw.explanation, fallbackExplanation) || fallbackExplanation,
+  };
+}
+
 export function validateVisualAuditResult(raw: unknown): Record<string, unknown> {
   if (!isPlainObject(raw)) throw invalidJsonShapeError('Visual Audit');
 
@@ -40,10 +52,35 @@ export function validateVisualAuditResult(raw: unknown): Record<string, unknown>
   const design = isPlainObject(raw.design) ? raw.design : {};
   const mkt = isPlainObject(raw.marketingEffectiveness) ? raw.marketingEffectiveness : {};
   const redesign = isPlainObject(raw.redesignedDirection) ? raw.redesignedDirection : {};
+  const pillars = isPlainObject(raw.pillarScores) ? raw.pillarScores : {};
 
   return {
     creativeType: creativeType || 'Social Creative',
     overallEvaluation: overallEvaluation || 'Evaluation generated from uploaded visual.',
+    subjectiveScoringDisclaimer:
+      asString(
+        raw.subjectiveScoringDisclaimer,
+        'Subjective creative craft scores (1–10) reflect visual audit judgment only — not measured impressions, CTR, or historical engagement.'
+      ) ||
+      'Subjective creative craft scores (1–10) reflect visual audit judgment only — not measured impressions, CTR, or historical engagement.',
+    pillarScores: {
+      thumbstop: normalizeAuditPillar(
+        pillars.thumbstop,
+        asString(mkt.attentionPotential, 'Evaluated based on visual hook contrast and focal clarity.')
+      ),
+      compositionHierarchy: normalizeAuditPillar(
+        pillars.compositionHierarchy,
+        asString(comp.visualHierarchy, 'Evaluated based on focal balance, framing, and reading flow.')
+      ),
+      colorTypography: normalizeAuditPillar(
+        pillars.colorTypography,
+        asString(design.typographyReadability, 'Evaluated based on contrast, palette cohesion, and type legibility.')
+      ),
+      brandFit: normalizeAuditPillar(
+        pillars.brandFit,
+        asString(design.brandingConsistency, 'Evaluated based on brand tone, visual consistency, and audience alignment.')
+      ),
+    },
     composition: {
       subjectPlacement: asString(comp.subjectPlacement, 'Not specified'),
       framing: asString(comp.framing, 'Not specified'),
@@ -68,8 +105,15 @@ export function validateVisualAuditResult(raw: unknown): Record<string, unknown>
     },
     strengths: asStringArray(raw.strengths),
     weaknesses: asStringArray(raw.weaknesses),
+    platformImprovements:
+      asStringArray(raw.platformImprovements).length > 0
+        ? asStringArray(raw.platformImprovements)
+        : asStringArray(raw.recommendedChanges),
     improvementOpportunities: asStringArray(raw.improvementOpportunities),
     recommendedChanges: asStringArray(raw.recommendedChanges),
+    imageGenerationPrompt:
+      asString(raw.imageGenerationPrompt) ||
+      `${asString(redesign.conceptTitle, 'Redesigned creative')}: ${asString(redesign.creativeDirection)}. Layout: ${asString(redesign.compositionLayout)}. Palette: ${asString(redesign.colorPalette)}.`,
     redesignedDirection: {
       conceptTitle: asString(redesign.conceptTitle, 'Redesigned Creative Concept'),
       creativeDirection: asString(redesign.creativeDirection, 'Not specified'),
@@ -84,7 +128,7 @@ export function validateVisualAuditResult(raw: unknown): Record<string, unknown>
 }
 
 const VALID_VISUAL_STYLES = new Set(['editorial_photo', 'bold_typography', 'data_card', 'quote_frame']);
-const VALID_ASPECT_RATIOS = new Set(['4:5', '9:16', '16:9', '1:1']);
+const VALID_ASPECT_RATIOS = new Set(['4:5', '9:16', '16:9', '1:1', '2:3']);
 
 function normalizePlatformPack(raw: unknown, fallbackPlatform = 'Instagram'): Record<string, unknown> | null {
   if (!isPlainObject(raw)) return null;
@@ -94,6 +138,9 @@ function normalizePlatformPack(raw: unknown, fallbackPlatform = 'Instagram'): Re
   return {
     platform: asString(raw.platform, fallbackPlatform) || fallbackPlatform,
     format: asString(raw.format, 'Post') || 'Post',
+    ...(asString(raw.creativeTitle) ? { creativeTitle: asString(raw.creativeTitle) } : {}),
+    ...(asString(raw.creativeObjective) ? { creativeObjective: asString(raw.creativeObjective) } : {}),
+    ...(asString(raw.audienceInsight) ? { audienceInsight: asString(raw.audienceInsight) } : {}),
     hook: asString(raw.hook),
     body: asString(raw.body),
     cta: asString(raw.cta),
@@ -103,6 +150,16 @@ function normalizePlatformPack(raw: unknown, fallbackPlatform = 'Instagram'): Re
     visualKicker: asString(raw.visualKicker),
     visualStyle: VALID_VISUAL_STYLES.has(visualStyleRaw) ? visualStyleRaw : 'editorial_photo',
     aspectRatio: VALID_ASPECT_RATIOS.has(aspectRaw) ? aspectRaw : '4:5',
+    ...(asString(raw.imageGenerationPrompt)
+      ? { imageGenerationPrompt: asString(raw.imageGenerationPrompt) }
+      : {}),
+    ...(asString(raw.compositionInstructions)
+      ? { compositionInstructions: asString(raw.compositionInstructions) }
+      : {}),
+    ...(asString(raw.colorTypographySpec)
+      ? { colorTypographySpec: asString(raw.colorTypographySpec) }
+      : {}),
+    ...(asString(raw.whyItFitsPlatform) ? { whyItFitsPlatform: asString(raw.whyItFitsPlatform) } : {}),
     seoKeywords: asStringArray(raw.seoKeywords),
     hashtags: asStringArray(raw.hashtags),
     postingNote: asString(raw.postingNote),
@@ -346,6 +403,49 @@ export function validateCompetitorIntelResult(
     topPerformingAngles: asStringArray(raw.topPerformingAngles),
     gapsAndOpportunities: asStringArray(raw.gapsAndOpportunities),
     differentiationPlaybook: asStringArray(raw.differentiationPlaybook),
+  };
+}
+
+export function validatePlatformPlaybookResult(
+  raw: unknown,
+  fallbackPlatform: string
+): Record<string, unknown> {
+  if (!isPlainObject(raw)) throw invalidJsonShapeError('Platform Playbook');
+
+  const summary = asString(raw.summary).trim();
+  const rawFormats = Array.isArray(raw.nativeFormats) ? raw.nativeFormats : [];
+  const nativeFormats = rawFormats
+    .filter(isPlainObject)
+    .map((f) => ({
+      format: asString(f.format, 'Post'),
+      bestFor: asString(f.bestFor),
+      idealLength: asString(f.idealLength),
+    }))
+    .filter((f) => f.format.trim().length > 0);
+
+  const rawKpis = Array.isArray(raw.primaryKpis) ? raw.primaryKpis : [];
+  const primaryKpis = rawKpis
+    .filter(isPlainObject)
+    .map((k) => ({
+      kpi: asString(k.kpi),
+      whyItMatters: asString(k.whyItMatters),
+    }))
+    .filter((k) => k.kpi.trim().length > 0);
+
+  if (!summary && nativeFormats.length === 0) {
+    throw invalidJsonShapeError('Platform Playbook');
+  }
+
+  return {
+    platform: asString(raw.platform, fallbackPlatform) || fallbackPlatform,
+    summary,
+    nativeFormats,
+    hookPatterns: asStringArray(raw.hookPatterns),
+    postingCadence: asString(raw.postingCadence),
+    primaryKpis,
+    audienceBehaviours: asStringArray(raw.audienceBehaviours),
+    commonMistakes: asStringArray(raw.commonMistakes),
+    currentTrendsNote: asString(raw.currentTrendsNote),
   };
 }
 

@@ -848,11 +848,18 @@ export const AiProvidersModal: React.FC<AiProvidersModalProps> = ({
                   const chosenModelId = getChosenModelId(provider);
                   const showPaid = Boolean(showPaidByProvider[provider.id]);
                   const hasPaidModels = provider.models.some((m) => m.isPaid);
-                  const visibleModels = showPaid
+                  const selectedPaidModel = provider.models.find((m) => m.id === chosenModelId);
+                  const baseVisibleModels = showPaid
                     ? provider.models
                     : provider.models.filter((m) => !m.isPaid);
+                  const visibleModels =
+                    !showPaid &&
+                    selectedPaidModel &&
+                    !baseVisibleModels.some((m) => m.id === selectedPaidModel.id)
+                      ? [selectedPaidModel, ...baseVisibleModels]
+                      : baseVisibleModels;
                   const chosenModelObj =
-                    provider.models.find((m) => m.id === chosenModelId) || visibleModels[0];
+                    selectedPaidModel || visibleModels[0];
                   const feedback = feedbackByProvider[provider.id];
                   const isBusy =
                     busyAction === `save-${provider.id}` ||

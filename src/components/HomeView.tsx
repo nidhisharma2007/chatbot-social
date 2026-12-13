@@ -5,8 +5,11 @@ import {
   BarChart3,
   CalendarDays,
   Compass,
+  Cpu,
   Eye,
+  FileSpreadsheet,
   Globe,
+  Home,
   Image as ImageIcon,
   Layers,
   MessageSquare,
@@ -21,6 +24,7 @@ import {
   ChatSession,
   SocialPlatform,
   StudioDraftRecord,
+  VisualAuditRecord,
   WorkspaceTab,
 } from '../types/bloom';
 import { BloomCore, BloomCoreState } from './BloomCore';
@@ -32,11 +36,18 @@ interface HomeViewProps {
   calendars: CalendarPlan[];
   reports: AnalyticsReport[];
   studioDrafts: StudioDraftRecord[];
+  visualAudits?: VisualAuditRecord[];
   onNavigateTab: (tab: WorkspaceTab) => void;
   onSelectSession: (id: string) => void;
+  onOpenProviders?: () => void;
   onLaunchCommand: (
     prompt: string,
-    opts: { postCards: boolean; grounding: boolean; platforms: SocialPlatform[] }
+    opts: {
+      postCards: boolean;
+      grounding: boolean;
+      platforms: SocialPlatform[];
+      targetTab?: WorkspaceTab | 'auto';
+    }
   ) => void;
 }
 
@@ -49,10 +60,19 @@ const WORKSPACE_MODULES: {
   accent: string;
 }[] = [
   {
+    id: 'home',
+    title: 'Command Home',
+    description:
+      'Live KPI overview from your latest uploaded CSV, recent workspace activity, and universal prompt routing.',
+    actionLabel: 'Active Workspace',
+    icon: Home,
+    accent: 'text-cyan-600 dark:text-cyan-400',
+  },
+  {
     id: 'copilot',
     title: 'AI Co-Pilot',
     description:
-      'Strategy & research, content ideation, analytics interpretation, and campaign brainstorming in one conversational thread.',
+      'Multimodal strategy chat with images, audio, video, PDFs, brand comparisons, and optional Web Grounding.',
     actionLabel: 'Open Co-Pilot',
     icon: MessageSquare,
     accent: 'text-cyan-600 dark:text-cyan-400',
@@ -61,7 +81,7 @@ const WORKSPACE_MODULES: {
     id: 'platforms',
     title: 'Platform Intelligence',
     description:
-      'Focus deeply on a single social network or compare performance, growth, and content rankings across multiple platforms.',
+      'Platform playbooks across 10 networks, individual post deep-dives, and sourced competitor comparisons.',
     actionLabel: 'Explore Platforms',
     icon: Globe,
     accent: 'text-teal-600 dark:text-teal-400',
@@ -70,7 +90,7 @@ const WORKSPACE_MODULES: {
     id: 'analytics',
     title: 'Analytics Lab',
     description:
-      'Upload one or multiple CSV performance exports, verify metrics, compare formats, and ask BLOOM questions on real numbers.',
+      'Upload multiple CSV/TSV files, audit messy data quality, inspect charts, and ask BLOOM questions on exact numbers.',
     actionLabel: 'Open Analytics Lab',
     icon: BarChart3,
     accent: 'text-cyan-600 dark:text-cyan-400',
@@ -79,7 +99,7 @@ const WORKSPACE_MODULES: {
     id: 'studio',
     title: 'Content Studio',
     description:
-      'Build platform-specific post drafts, hooks, captions, video scripts, hashtags, and storyboards with persistent draft saving.',
+      'Creative Context Engine producing scripts, hooks, post cards, AI images, and editable layout previews.',
     actionLabel: 'Open Studio',
     icon: Sparkles,
     accent: 'text-violet-600 dark:text-violet-400',
@@ -88,7 +108,7 @@ const WORKSPACE_MODULES: {
     id: 'visual',
     title: 'Visual Audit',
     description:
-      'Audit thumbnails, carousels, and ad creatives across hierarchy, typography, color, layout, and platform fit.',
+      'Score thumbnails, ads, and carousels across 4 visual craft pillars with platform tweaks and Studio handoff.',
     actionLabel: 'Inspect Visuals',
     icon: Eye,
     accent: 'text-teal-600 dark:text-teal-400',
@@ -97,7 +117,7 @@ const WORKSPACE_MODULES: {
     id: 'calendar',
     title: 'Campaign Plan',
     description:
-      'Plan multi-platform timelines with objectives, target audience, interactive milestones, Gantt views, and CSV exports.',
+      'Build editable 7-, 14-, and 30-day plans with calendar grid, timeline, Gantt, table views, and CSV export.',
     actionLabel: 'Plan Campaign',
     icon: CalendarDays,
     accent: 'text-cyan-600 dark:text-cyan-400',
@@ -106,7 +126,7 @@ const WORKSPACE_MODULES: {
     id: 'brand',
     title: 'Brand Workspace',
     description:
-      'Manage brand overview, identity, target audience, voice, products, competitors, visual palette, and guidelines (optional).',
+      'Configure brand identity, color palette, target audience, voice, competitors, and guidelines (optional).',
     actionLabel: 'Manage Brands',
     icon: Layers,
     accent: 'text-violet-600 dark:text-violet-400',
@@ -115,27 +135,50 @@ const WORKSPACE_MODULES: {
 
 const QUICK_LAUNCH_IDEAS = [
   {
-    label: 'Multi-platform campaign with visuals',
+    label: '30-day growth strategy',
+    prompt:
+      'Build a 30-day growth strategy using our uploaded performance data, current platform trends, and brand guidelines.',
+    postCards: false,
+    grounding: true,
+    targetTab: 'copilot' as const,
+  },
+  {
+    label: 'Multi-platform posts + visuals',
     prompt:
       'Create a 3-platform launch series highlighting our core value proposition with platform-native hooks and visuals.',
     postCards: true,
     grounding: false,
+    targetTab: 'studio' as const,
   },
   {
-    label: 'Competitor gap & positioning audit',
+    label: 'Build 14-day campaign plan',
     prompt:
-      'Identify content gaps, audience positioning angles, and high-retention topics we can own on our selected platforms.',
-    postCards: false,
-    grounding: true,
-  },
-  {
-    label: 'Audience pain points & 4-pillar roadmap',
-    prompt:
-      'Map audience pain points into 4 distinct content pillars, creative formats, and weekly KPI benchmarks.',
+      'Create a 14-day multi-platform product awareness and conversion campaign schedule with daily hooks and CTAs.',
     postCards: false,
     grounding: false,
+    targetTab: 'calendar' as const,
   },
 ];
+
+export function detectPromptDestination(text: string): WorkspaceTab {
+  const lower = text.toLowerCase();
+  if (/(campaign\s*plan|content\s*calendar|schedule|\b(7|14|30)[-\s]?day\s*(calendar|plan|schedule))/i.test(lower)) {
+    return 'calendar';
+  }
+  if (/(storyboard|shot\s*list|script|carousel\s*pack|post\s*pack|content\s*studio|generate\s*image)/i.test(lower)) {
+    return 'studio';
+  }
+  if (/(visual\s*audit|audit\s*(this|my)?\s*(image|thumbnail|ad|creative)|thumbnail\s*review)/i.test(lower)) {
+    return 'visual';
+  }
+  if (/(competitor|playbook|post\s*deep[-\s]?dive|platform\s*intelligence)/i.test(lower)) {
+    return 'platforms';
+  }
+  if (/(upload\s*csv|analytics\s*lab|data\s*quality|engagement\s*rate\s*chart|kpi\s*breakdown)/i.test(lower)) {
+    return 'analytics';
+  }
+  return 'copilot';
+}
 
 export const HomeView: React.FC<HomeViewProps> = ({
   brand,
@@ -143,17 +186,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
   calendars,
   reports,
   studioDrafts,
+  visualAudits = [],
   onNavigateTab,
   onSelectSession,
+  onOpenProviders,
   onLaunchCommand,
 }) => {
   const [command, setCommand] = useState('');
   const [postCards, setPostCards] = useState(false);
   const [grounding, setGrounding] = useState(false);
+  const [routeTarget, setRouteTarget] = useState<WorkspaceTab | 'auto'>('auto');
   const [selectedPlatforms, setSelectedPlatforms] = useState<SocialPlatform[]>(
     brand?.preferredPlatforms && brand.preferredPlatforms.length > 0
       ? brand.preferredPlatforms.slice(0, 4)
-      : ['Instagram', 'YouTube']
+      : ['Instagram', 'TikTok']
   );
 
   const coreState: BloomCoreState =
@@ -161,10 +207,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const latestReport = reports[0] || null;
   const activeCalendar = calendars[0] || null;
-  const totalUploadedRows = useMemo(
-    () => reports.reduce((sum, r) => sum + (Array.isArray(r.rows) ? r.rows.length : 0), 0),
-    [reports]
-  );
+  const latestAudit = visualAudits[0] || null;
+
+  const detectedDestination = useMemo(() => {
+    if (routeTarget !== 'auto') return routeTarget;
+    return command.trim() ? detectPromptDestination(command) : 'copilot';
+  }, [routeTarget, command]);
 
   const sparklinePath = useMemo(() => {
     if (!latestReport || !Array.isArray(latestReport.rows) || latestReport.rows.length === 0) {
@@ -191,8 +239,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!command.trim()) return;
-    onLaunchCommand(command.trim(), { postCards, grounding, platforms: selectedPlatforms });
+    onLaunchCommand(command.trim(), {
+      postCards,
+      grounding,
+      platforms: selectedPlatforms,
+      targetTab: routeTarget === 'auto' ? detectPromptDestination(command) : routeTarget,
+    });
   };
+
+  const totalSavesAndShares = latestReport
+    ? latestReport.summary.totalSaves + latestReport.summary.totalShares
+    : 0;
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-8 space-y-8">
@@ -208,11 +265,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
             <BloomCore state={coreState} size="lg" className="mt-0.5 hidden sm:inline-flex" />
             <div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>Brand Context</span>
+                <span>Active Brand</span>
                 <span aria-hidden="true">·</span>
                 {brand ? (
                   <>
-                    <span className="font-medium text-cyan-700 dark:text-cyan-300">
+                    <span className="font-semibold text-cyan-700 dark:text-cyan-300">
                       {brand.name}
                     </span>
                     {brand.industry && (
@@ -221,10 +278,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         <span>{brand.industry}</span>
                       </>
                     )}
+                    {brand.colorPalette && brand.colorPalette.length > 0 && (
+                      <span className="inline-flex items-center gap-1 ml-1">
+                        {brand.colorPalette.slice(0, 4).map((hex) => (
+                          <span
+                            key={hex}
+                            className="h-2.5 w-2.5 rounded-full border border-white/60"
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </span>
+                    )}
                   </>
                 ) : (
                   <span className="font-medium text-slate-600 dark:text-slate-300">
-                    No active brand selected.
+                    No active brand selected (brandless workspace)
                   </span>
                 )}
               </div>
@@ -232,22 +300,36 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 Adaptive Social Media Command Center
               </h2>
               <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                Launch strategy conversations, inspect platform metrics, generate platform-native content drafts, audit visual assets, and build campaign timelines from one workspace — with or without a brand profile.
+                {brand?.description
+                  ? brand.description
+                  : 'Inspect verified CSV analytics, launch multimodal strategy chats, create platform-native content packs, audit visuals, and build campaign plans from one workspace.'}
               </p>
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => onNavigateTab('brand')}
-            className="inline-flex shrink-0 items-center gap-2 self-start rounded-lg border border-slate-200 bg-white/80 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/40 hover:text-cyan-700 dark:border-slate-800 dark:bg-[#0F172B] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300 whitespace-nowrap"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>{brand ? 'Open Brand Workspace' : 'Brand Workspace (Optional)'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start shrink-0">
+            {onOpenProviders && (
+              <button
+                type="button"
+                onClick={onOpenProviders}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white/80 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/40 hover:text-cyan-700 dark:border-slate-800 dark:bg-[#0F172B] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300 whitespace-nowrap"
+              >
+                <Cpu className="h-3.5 w-3.5" />
+                <span>AI Models</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigateTab('brand')}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white/80 px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/40 hover:text-cyan-700 dark:border-slate-800 dark:bg-[#0F172B] dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300 whitespace-nowrap"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>{brand ? 'Edit Brand' : 'Brand Workspace (Optional)'}</span>
+            </button>
+          </div>
         </div>
 
-        {/* Prominent AI Command Input */}
+        {/* Universal Prompt Router Bar */}
         <form onSubmit={handleSubmit} className="mt-6 space-y-3">
           <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 transition-colors focus-within:border-cyan-500 dark:border-slate-800 dark:bg-[#060A15]/90 dark:focus-within:border-cyan-400">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -257,8 +339,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 onChange={(e) => setCommand(e.target.value)}
                 placeholder={
                   brand
-                    ? `Give Bloom a topic, campaign goal, or question for ${brand.name}...`
-                    : 'Give Bloom a topic, campaign goal, or platform question to launch immediately...'
+                    ? `Route any task for ${brand.name} — strategy chat, Content Studio pack, 14-day calendar, or competitor audit...`
+                    : 'Enter any strategy question, Content Studio topic, campaign plan brief, or analytics task...'
                 }
                 className="w-full resize-none bg-transparent px-1 py-1 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-500"
                 onKeyDown={(e) => {
@@ -268,15 +350,31 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   }
                 }}
               />
-              <motion.button
-                whileTap={{ scale: 0.97 }}
-                type="submit"
-                disabled={!command.trim()}
-                className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400 whitespace-nowrap"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span>Launch in Co-Pilot</span>
-              </motion.button>
+              <div className="flex shrink-0 items-center gap-2">
+                <select
+                  aria-label="Destination workspace"
+                  value={routeTarget}
+                  onChange={(e) => setRouteTarget(e.target.value as WorkspaceTab | 'auto')}
+                  className="h-10 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
+                >
+                  <option value="auto">Auto-Route ({detectedDestination})</option>
+                  <option value="copilot">AI Co-Pilot</option>
+                  <option value="studio">Content Studio</option>
+                  <option value="calendar">Campaign Plan</option>
+                  <option value="platforms">Platform Intel</option>
+                  <option value="analytics">Analytics Lab</option>
+                  <option value="visual">Visual Audit</option>
+                </select>
+                <motion.button
+                  whileTap={{ scale: 0.97 }}
+                  type="submit"
+                  disabled={!command.trim()}
+                  className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-lg bg-cyan-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400 whitespace-nowrap"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  <span>Route Request</span>
+                </motion.button>
+              </div>
             </div>
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/80 pt-2.5 dark:border-slate-800/80">
@@ -333,7 +431,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <span className="text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              Try a workflow:
+              Quick workflows:
             </span>
             {QUICK_LAUNCH_IDEAS.map((idea) => (
               <button
@@ -344,6 +442,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     postCards: idea.postCards,
                     grounding: idea.grounding,
                     platforms: selectedPlatforms,
+                    targetTab: idea.targetTab,
                   })
                 }
                 className="inline-flex items-center gap-1 rounded-md border border-slate-200/80 bg-white/75 px-2.5 py-1 text-xs font-medium text-slate-700 transition-colors hover:border-cyan-500/50 hover:text-cyan-700 dark:border-slate-800 dark:bg-[#0D1426]/80 dark:text-slate-300 dark:hover:border-cyan-400/40 dark:hover:text-cyan-300 whitespace-nowrap"
@@ -356,81 +455,144 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </form>
       </motion.section>
 
-      {/* Real Workspace Activity Totals (zero fake metrics) */}
-      <section aria-label="Workspace metrics" className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Uploaded CSV Rows
-          </p>
-          <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-            {totalUploadedRows.toLocaleString()}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {reports.length} {reports.length === 1 ? 'dataset' : 'datasets'} saved
-          </p>
+      {/* Four Active-Brand Verified Analytics KPI Cards (or Honest Empty State) */}
+      <section aria-label="Active brand KPIs" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Latest Performance KPIs {brand ? `— ${brand.name}` : ''}
+            </h3>
+            {latestReport ? (
+              <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/30 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/10 dark:text-emerald-300">
+                <FileSpreadsheet className="h-3 w-3" />
+                Source: {latestReport.fileName} · Updated{' '}
+                {new Date(latestReport.createdAt).toLocaleDateString()}
+              </span>
+            ) : (
+              <span className="rounded border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-400">
+                No analytics CSV uploaded yet
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigateTab('analytics')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-cyan-700 hover:underline dark:text-cyan-300"
+          >
+            <span>{latestReport ? 'Inspect Full Analytics' : 'Upload Analytics CSV'}</span>
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </button>
         </div>
 
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Strategy Sessions
-          </p>
-          <p className="mt-1 font-mono text-2xl font-semibold text-cyan-600 dark:text-cyan-400 tabular-nums">
-            {sessions.length}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Active scope threads
-          </p>
-        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Total Views / Reach
+              </p>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                {latestReport ? 'Verified' : 'Empty'}
+              </span>
+            </div>
+            <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+              {latestReport ? latestReport.summary.totalViews.toLocaleString() : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {latestReport
+                ? `${latestReport.summary.totalPosts} posts · ${latestReport.summary.totalReach.toLocaleString()} reach`
+                : 'Upload a CSV to compute views'}
+            </p>
+          </div>
 
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Saved Content Drafts
-          </p>
-          <p className="mt-1 font-mono text-2xl font-semibold text-violet-600 dark:text-violet-400 tabular-nums">
-            {studioDrafts.length}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Content Studio library
-          </p>
-        </div>
+          <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Avg Engagement Rate
+              </p>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-cyan-600 dark:text-cyan-400">
+                {latestReport ? 'Derived' : 'Empty'}
+              </span>
+            </div>
+            <p className="mt-1 font-mono text-2xl font-semibold text-cyan-600 dark:text-cyan-400 tabular-nums">
+              {latestReport ? `${latestReport.summary.avgEngagementRate}%` : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {latestReport
+                ? 'Interactions ÷ Reach/Views × 100'
+                : 'Calculated from uploaded CSV'}
+            </p>
+          </div>
 
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
-          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Campaign Plans
-          </p>
-          <p className="mt-1 font-mono text-2xl font-semibold text-teal-600 dark:text-teal-400 tabular-nums">
-            {calendars.length}
-          </p>
-          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {activeCalendar ? `${activeCalendar.items.length} scheduled posts` : 'None created'}
-          </p>
+          <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Total Saves &amp; Shares
+              </p>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                {latestReport ? 'Verified' : 'Empty'}
+              </span>
+            </div>
+            <p className="mt-1 font-mono text-2xl font-semibold text-violet-600 dark:text-violet-400 tabular-nums">
+              {latestReport ? totalSavesAndShares.toLocaleString() : '—'}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {latestReport
+                ? `${latestReport.summary.totalSaves.toLocaleString()} saves · ${latestReport.summary.totalShares.toLocaleString()} shares`
+                : 'Awaiting CSV upload'}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Top Content Format
+              </p>
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                {latestReport ? 'Verified' : 'Empty'}
+              </span>
+            </div>
+            <p className="mt-1 truncate font-display text-lg font-semibold text-teal-600 dark:text-teal-400">
+              {latestReport ? latestReport.summary.topFormat || '—' : '—'}
+            </p>
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {latestReport
+                ? `Best post: ${latestReport.summary.bestPostTitle || '—'}`
+                : 'Zero fabricated metrics shown'}
+            </p>
+          </div>
         </div>
       </section>
 
-      {/* Complete Workspace Directory (All 7 modules directly accessible) */}
-      <section aria-label="Workspaces" className="space-y-3">
+      {/* Complete Workspace Directory (All 8 Workspaces directly accessible) */}
+      <section aria-label="All 8 Workspaces" className="space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Workspaces
+            All 8 Workspaces
           </h3>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Open any module directly
+            Direct quick-access to every BLOOM tool
           </span>
         </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {WORKSPACE_MODULES.map((mod, idx) => {
             const Icon = mod.icon;
+            const isCurrent = mod.id === 'home';
             return (
               <motion.button
                 key={mod.id}
                 type="button"
                 initial={{ opacity: 0, y: 8 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.22, delay: idx * 0.035 }}
+                transition={{ duration: 0.22, delay: idx * 0.03 }}
                 whileHover={{ y: -3 }}
                 whileTap={{ scale: 0.99 }}
                 onClick={() => onNavigateTab(mod.id)}
-                className="group flex flex-col justify-between rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-md p-5 text-left transition-colors hover:border-cyan-500/45 dark:border-slate-800/90 dark:bg-[#0A101F]/80 dark:hover:border-cyan-400/40"
+                className={`group flex flex-col justify-between rounded-xl border p-5 text-left backdrop-blur-md transition-colors ${
+                  isCurrent
+                    ? 'border-cyan-500/45 bg-cyan-50/40 dark:border-cyan-400/40 dark:bg-cyan-500/10'
+                    : 'border-slate-200/90 bg-white/85 hover:border-cyan-500/45 dark:border-slate-800/90 dark:bg-[#0A101F]/80 dark:hover:border-cyan-400/40'
+                }`}
               >
                 <div>
                   <div className="flex items-center justify-between">
@@ -453,10 +615,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </section>
 
-      {/* Real Activity & Intelligence Pulse */}
+      {/* Real Activity, Analytics Sparkline & Recent Audits/Drafts/Campaigns */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Analytics Pulse (7 cols) */}
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-md p-6 lg:col-span-7 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
+        {/* Analytics Pulse (6 cols) */}
+        <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-md p-6 lg:col-span-6 dark:border-slate-800/90 dark:bg-[#0A101F]/80">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <BarChart3 className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />
@@ -475,34 +637,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
 
           {latestReport ? (
-            <div className="mt-5 space-y-5">
-              <div className="grid grid-cols-3 gap-4 border-b border-slate-200/70 pb-4 dark:border-slate-800/80">
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Total Views</p>
-                  <p className="mt-1 font-mono text-xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                    {latestReport.summary.totalViews.toLocaleString()}
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Avg Engagement</p>
-                  <p className="mt-1 font-mono text-xl font-semibold text-cyan-600 dark:text-cyan-400 tabular-nums">
-                    {latestReport.summary.avgEngagementRate}%
-                  </p>
-                </div>
-                <div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Top Format</p>
-                  <p className="mt-1 truncate text-base font-semibold text-slate-900 dark:text-slate-100">
-                    {latestReport.summary.topFormat}
-                  </p>
-                </div>
-              </div>
-
+            <div className="mt-5 space-y-4">
               {sparklinePath && (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                     <span className="truncate">{latestReport.fileName}</span>
                     <span className="font-mono tabular-nums">
-                      {latestReport.summary.totalPosts} posts analyzed
+                      {latestReport.summary.totalPosts} posts · {reports.length} datasets
                     </span>
                   </div>
                   <svg
@@ -525,11 +666,26 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   </svg>
                 </div>
               )}
+
+              <div className="border-t border-slate-200/70 pt-3 text-xs text-slate-600 dark:border-slate-800/80 dark:text-slate-400 space-y-1">
+                <p>
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    Best Performer:{' '}
+                  </span>
+                  {latestReport.summary.bestPostTitle || '—'}
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    Needs Optimization:{' '}
+                  </span>
+                  {latestReport.summary.weakPostTitle || '—'}
+                </p>
+              </div>
             </div>
           ) : (
             <div className="mt-5 flex flex-col items-start justify-between gap-4 border-t border-slate-200/70 pt-5 dark:border-slate-800/80 sm:flex-row sm:items-center">
               <p className="text-sm text-slate-600 dark:text-slate-400">
-                No performance data available. Upload CSV exports in Analytics Lab{' '}
+                No analytics uploaded yet{' '}
                 {brand ? (
                   <>
                     for{' '}
@@ -539,8 +695,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     .
                   </>
                 ) : (
-                  'to explore metrics across platforms.'
-                )}
+                  'for this workspace.'
+                )}{' '}
+                Upload CSV or TSV exports in Analytics Lab to populate live KPIs and trend charts.
               </p>
               <button
                 type="button"
@@ -553,14 +710,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
           )}
         </div>
 
-        {/* Upcoming Campaign & Recent Sessions (5 cols) */}
-        <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-md p-6 lg:col-span-5 dark:border-slate-800/90 dark:bg-[#0A101F]/80 space-y-5">
+        {/* Recent AI Conversations, Drafts, Audits & Campaigns (6 cols) */}
+        <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-md p-6 lg:col-span-6 dark:border-slate-800/90 dark:bg-[#0A101F]/80 space-y-5">
+          {/* Recent Co-Pilot Chats */}
           <div>
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Compass className="h-4 w-4 text-violet-600 dark:text-violet-400" />
                 <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Recent Strategy Sessions
+                  Recent AI Conversations ({sessions.length})
                 </h3>
               </div>
               <button
@@ -572,9 +730,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
             </div>
             {sessions.length > 0 ? (
-              <ul className="mt-3 divide-y divide-slate-200/70 dark:divide-slate-800/80">
-                {sessions.slice(0, 3).map((s) => (
-                  <li key={s.id} className="py-2 first:pt-0 last:pb-0">
+              <ul className="mt-2.5 divide-y divide-slate-200/70 dark:divide-slate-800/80">
+                {sessions.slice(0, 2).map((s) => (
+                  <li key={s.id} className="py-1.5 first:pt-0 last:pb-0">
                     <button
                       type="button"
                       onClick={() => {
@@ -595,15 +753,67 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </ul>
             ) : (
               <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                No strategy sessions yet. Launch a prompt above to begin.
+                No conversations yet.
               </p>
             )}
           </div>
 
+          {/* Recent Studio Drafts & Visual Audits */}
+          <div className="grid grid-cols-1 gap-4 border-t border-slate-200/70 pt-4 sm:grid-cols-2 dark:border-slate-800/80">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Recent Studio Drafts ({studioDrafts.length})
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('studio')}
+                  className="text-[11px] font-medium text-cyan-700 hover:underline dark:text-cyan-300"
+                >
+                  Open
+                </button>
+              </div>
+              {studioDrafts.length > 0 ? (
+                <p className="mt-1.5 truncate text-xs text-slate-600 dark:text-slate-300">
+                  {studioDrafts[0].title}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  No saved drafts yet.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Visual Audits ({visualAudits.length})
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('visual')}
+                  className="text-[11px] font-medium text-cyan-700 hover:underline dark:text-cyan-300"
+                >
+                  Open
+                </button>
+              </div>
+              {latestAudit ? (
+                <p className="mt-1.5 truncate text-xs text-slate-600 dark:text-slate-300">
+                  {latestAudit.platform}: {latestAudit.result.redesignedDirection?.conceptTitle || latestAudit.imageName}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  No visual audits saved yet.
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Active Campaign Plan */}
           <div className="border-t border-slate-200/70 pt-4 dark:border-slate-800/80">
             <div className="flex items-center justify-between gap-2">
               <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Active Campaign Plan
+                Active Campaign Plan ({calendars.length})
               </h4>
               <button
                 type="button"
@@ -614,32 +824,30 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
             </div>
             {activeCalendar ? (
-              <div className="mt-2.5 space-y-2">
+              <div className="mt-2 space-y-1.5">
                 <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
                   {activeCalendar.title}
                 </p>
-                <div className="space-y-1.5">
-                  {activeCalendar.items.slice(0, 2).map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400"
-                    >
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        <PlatformIcon platform={item.platform} size={12} />
-                        <span className="truncate">
-                          {item.platform} · {item.topic}
-                        </span>
+                {activeCalendar.items.slice(0, 2).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400"
+                  >
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      <PlatformIcon platform={item.platform} size={12} />
+                      <span className="truncate">
+                        {item.platform} · {item.topic}
                       </span>
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums">
-                        {item.date.slice(5)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                      {item.date.slice(5)}
+                    </span>
+                  </div>
+                ))}
               </div>
             ) : (
-              <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                No campaigns scheduled. Create a campaign in Campaign Plan.
+              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                No campaigns scheduled yet.
               </p>
             )}
           </div>

@@ -7,6 +7,7 @@ import {
   BreakdownMetric,
   DatasetColumnKey,
   DatasetPlatformConfidence,
+  DatasetQualityReport,
   SocialPlatform,
 } from '../types/bloom';
 
@@ -295,25 +296,34 @@ export const AUTO_COLUMN_ALIASES: Record<DatasetColumnKey, string[]> = {
   ctr: ['ctr', 'clickthroughrate', 'impressionsctr'],
 };
 
-function detectDelimiter(text: string): ',' | '\t' | ';' {
-  const firstLineEnd = text.search(/\r?\n/);
-  const headerLine = firstLineEnd === -1 ? text : text.slice(0, firstLineEnd);
-  let commas = 0;
-  let tabs = 0;
-  let semis = 0;
-  let inQuotes = false;
-  for (let i = 0; i < headerLine.length; i++) {
-    const c = headerLine[i];
-    if (c === '"') inQuotes = !inQuotes;
-    else if (!inQuotes) {
-      if (c === ',') commas++;
-      else if (c === '\t') tabs++;
-      else if (c === ';') semis++;
+function detectDelimiter(text: string): ',' | '\t' | ';' | '|' {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0).slice(0, 12);
+  let bestDelim: ',' | '\t' | ';' | '|' = ',';
+  let bestScore = 0;
+
+  for (const delim of [',', '\t', ';', '|'] as const) {
+    let totalCount = 0;
+    let linesWithDelim = 0;
+    for (const line of lines) {
+      let inQuotes = false;
+      let lineCount = 0;
+      for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === '"') inQuotes = !inQuotes;
+        else if (!inQuotes && c === delim) lineCount++;
+      }
+      if (lineCount > 0) {
+        linesWithDelim++;
+        totalCount += lineCount;
+      }
+    }
+    const score = linesWithDelim >= 2 ? totalCount : totalCount * 0.5;
+    if (score > bestScore) {
+      bestScore = score;
+      bestDelim = delim;
     }
   }
-  if (tabs > commas && tabs >= semis) return '\t';
-  if (semis > commas && semis > tabs) return ';';
-  return ',';
+  return bestDelim;
 }
 
 function parseCsvLines(text: string): string[][] {
@@ -361,6 +371,60 @@ function normalizeHeaderName(header: string): string {
   return header.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+const ALL_KNOWN_HEADER_ALIASES = new Set<string>(
+  Object.values(AUTO_COLUMN_ALIASES).flat()
+);
+
+function findHeaderRowIndex(rows: string[][]): number {
+  const scanLimit = Math.min(8, rows.length - 1);
+  if (scanLimit <= 0) return 0;
+
+  let bestIdx = 0;
+  let bestScore = -1;
+
+  for (let i = 0; i < scanLimit; i++) {
+    const cells = rows[i];
+    const nonEmpty = cells.filter((c) => c.trim().length > 0);
+    if (nonEmpty.length < 2) continue;
+
+    let aliasHits = 0;
+    for (const cell of nonEmpty) {
+      const norm = normalizeHeaderName(cell);
+      if (!norm) continue;
+      if (ALL_KNOWN_HEADER_ALIASES.has(norm)) {
+        aliasHits += 2;
+      } else {
+        for (const alias of ALL_KNOWN_HEADER_ALIASES) {
+          if (norm.includes(alias)) {
+            aliasHits += 1;
+            break;
+          }
+        }
+      }
+    }
+
+    // Prefer rows with clear schema matches and multi-column headers
+    const score = aliasHits * 10 + nonEmpty.length - i * 0.25;
+    if (score > bestScore && aliasHits > 0) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  // Only advance past row 0 when row 0 lacked real multi-column header aliases
+  if (bestIdx > 0) {
+    const row0Cells = rows[0].filter((c) => c.trim().length > 0);
+    const row0Hits = row0Cells.filter((c) => {
+      const n = normalizeHeaderName(c);
+      return ALL_KNOWN_HEADER_ALIASES.has(n);
+    }).length;
+    if (row0Cells.length <= 2 || row0Hits === 0) {
+      return bestIdx;
+    }
+  }
+  return 0;
+}
+
 function findColumnIndex(headers: string[], candidates: string[]): number | null {
   const normalized = headers.map(normalizeHeaderName);
   // Exact alias match pass first
@@ -376,23 +440,61 @@ function findColumnIndex(headers: string[], candidates: string[]): number | null
   return null;
 }
 
+const MISSING_SENTINELS = new Set([
+  '',
+  '-',
+  '--',
+  '---',
+  '—',
+  '–',
+  'n/a',
+  'na',
+  'n.a.',
+  'null',
+  'none',
+  'nil',
+  'nan',
+  '#n/a',
+  '#div/0!',
+  '#value!',
+  '#ref!',
+  '#name?',
+  '#num!',
+  'undefined',
+  'missing',
+  'tbd',
+  'unknown',
+  '(blank)',
+  'blank',
+]);
+
+function isMissingSentinel(raw: string | undefined): boolean {
+  if (raw === undefined || raw === null) return true;
+  const trimmed = raw.trim().toLowerCase();
+  return MISSING_SENTINELS.has(trimmed);
+}
+
 export function normalizeDateIso(raw: string): string {
   const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
+  if (!trimmed || isMissingSentinel(trimmed)) return '';
 
   // Already YYYY-MM-DD (or YYYY-MM-DDTHH:mm...)
   const isoMatch = trimmed.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
   if (isoMatch) {
-    const y = isoMatch[1];
-    const m = isoMatch[2].padStart(2, '0');
-    const d = isoMatch[3].padStart(2, '0');
-    if (Number(m) >= 1 && Number(m) <= 12 && Number(d) >= 1 && Number(d) <= 31) {
-      return `${y}-${m}-${d}`;
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      if (dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) {
+        return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
     }
+    return '';
   }
 
   // MM/DD/YYYY or DD/MM/YYYY
-  const slashMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})(?:\s.*)?$/);
+  const slashMatch = trimmed.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?:\s.*)?$/);
   if (slashMatch) {
     const a = Number(slashMatch[1]);
     const b = Number(slashMatch[2]);
@@ -405,14 +507,25 @@ export function normalizeDateIso(raw: string): string {
       month = b;
     }
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      return `${String(y)}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const dt = new Date(Date.UTC(y, month - 1, day));
+      if (dt.getUTCFullYear() === y && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day) {
+        return `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      }
     }
+    return '';
   }
 
   // YYYYMMDD
   const compactMatch = trimmed.match(/^(\d{4})(\d{2})(\d{2})$/);
   if (compactMatch) {
-    return `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
+    const y = Number(compactMatch[1]);
+    const m = Number(compactMatch[2]);
+    const d = Number(compactMatch[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) {
+      return `${compactMatch[1]}-${compactMatch[2]}-${compactMatch[3]}`;
+    }
+    return '';
   }
 
   // Natural month strings ("Nov 1, 2026" / "1 Nov 2026")
@@ -425,22 +538,129 @@ export function normalizeDateIso(raw: string): string {
     return `${y}-${m}-${d}`;
   }
 
-  return trimmed;
+  return '';
 }
 
-function toNum(val: string | undefined): number {
-  if (!val) return 0;
-  const cleaned = val.replace(/[^0-9.-]/g, '');
-  const n = Number(cleaned);
-  return Number.isFinite(n) && n >= 0 ? n : 0;
+interface ParsedCellResult {
+  value: number | undefined;
+  status: 'valid' | 'missing' | 'malformed' | 'negative_clamped';
 }
 
-function toOptionalNum(val: string | undefined): number | undefined {
-  if (!val || !val.trim()) return undefined;
-  const cleaned = val.replace(/[^0-9.-]/g, '');
-  if (!cleaned) return undefined;
+function parseNumericCell(
+  val: string | undefined,
+  opts?: { allowNegative?: boolean; durationUnit?: 'minutes' | 'seconds' }
+): ParsedCellResult {
+  if (isMissingSentinel(val)) {
+    return { value: undefined, status: 'missing' };
+  }
+  const raw = String(val).trim();
+
+  // Duration strings like "1:30" or "01:02:30"
+  const durMatch = raw.match(/^(\d+):([0-5]?\d)(?::([0-5]?\d))?$/);
+  if (durMatch) {
+    if (!opts?.durationUnit) {
+      return { value: undefined, status: 'malformed' };
+    }
+    const p1 = Number(durMatch[1]);
+    const p2 = Number(durMatch[2]);
+    const p3 = durMatch[3] !== undefined ? Number(durMatch[3]) : null;
+    const totalSeconds = p3 !== null ? p1 * 3600 + p2 * 60 + p3 : p1 * 60 + p2;
+    const value =
+      opts.durationUnit === 'minutes'
+        ? Number((totalSeconds / 60).toFixed(2))
+        : totalSeconds;
+    return { value, status: 'valid' };
+  }
+
+  // Shorthand suffixes: 12.4K, 1.2M, 2.5B
+  const suffixMatch = raw.match(/^([+-]?\s*[$€£]?\s*\d+(?:[.,]\d+)?)\s*([kmb])\b/i);
+  if (suffixMatch) {
+    const numPart = Number(suffixMatch[1].replace(/[^0-9.-]/g, '').replace(',', '.'));
+    if (Number.isFinite(numPart)) {
+      const unit = suffixMatch[2].toLowerCase();
+      const mult = unit === 'k' ? 1e3 : unit === 'm' ? 1e6 : 1e9;
+      const computed = numPart * mult;
+      if (computed < 0 && !opts?.allowNegative) {
+        return { value: 0, status: 'negative_clamped' };
+      }
+      return { value: Math.round(computed * 100) / 100, status: 'valid' };
+    }
+  }
+
+  // Strip currency, whitespace, percent signs
+  let cleaned = raw.replace(/[$€£¥%\s]/g, '');
+  // Handle European decimal comma when no dot exists and trailing digits are 1-2 chars
+  if (/^-?\d+,\d{1,2}$/.test(cleaned)) {
+    cleaned = cleaned.replace(',', '.');
+  } else {
+    cleaned = cleaned.replace(/,/g, '');
+  }
+
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(cleaned)) {
+    return { value: undefined, status: 'malformed' };
+  }
   const n = Number(cleaned);
-  return Number.isFinite(n) && n >= 0 ? n : undefined;
+  if (!Number.isFinite(n)) {
+    return { value: undefined, status: 'malformed' };
+  }
+  if (n < 0 && !opts?.allowNegative) {
+    return { value: 0, status: 'negative_clamped' };
+  }
+  return { value: n, status: 'valid' };
+}
+
+function normalizeFormatLabel(raw: string | undefined): string {
+  if (isMissingSentinel(raw)) return 'Post';
+  const cleaned = String(raw).trim().replace(/\s+/g, ' ');
+  const low = cleaned.toLowerCase();
+  if (/^(reel|reels|ig_reel|ig reel)$/.test(low)) return 'Reel';
+  if (/^(short|shorts|yt_short|yt short|youtube short|youtube shorts)$/.test(low)) return 'Short';
+  if (/^(carousel|carousels|album|multi[- ]?image)$/.test(low)) return 'Carousel';
+  if (/^(story|stories)$/.test(low)) return 'Story';
+  if (/^(video|vid|mp4)$/.test(low)) return 'Video';
+  if (/^(image|photo|static|static image)$/.test(low)) return 'Image';
+  if (/^(doc|document|pdf|slide|slides)$/.test(low)) return 'Document';
+  if (/^(thread|threads)$/.test(low)) return 'Thread';
+  if (/^(text|tweet|status)$/.test(low)) return 'Text';
+  if (/^(pin|idea pin|video pin)$/.test(low)) return cleaned.replace(/\b\w/g, (c) => c.toUpperCase());
+  return cleaned;
+}
+
+function isRepeatedHeaderRow(cols: string[], headers: string[]): boolean {
+  if (cols.length < 2 || headers.length < 2) return false;
+  let matches = 0;
+  let compared = 0;
+  const len = Math.min(cols.length, headers.length);
+  for (let i = 0; i < len; i++) {
+    const h = normalizeHeaderName(headers[i] || '');
+    const c = normalizeHeaderName(cols[i] || '');
+    if (!h) continue;
+    compared++;
+    if (h === c) matches++;
+  }
+  return compared >= 2 && matches >= Math.max(2, Math.floor(compared * 0.6));
+}
+
+function isSummaryOrTotalRow(cols: string[], mapping: AnalyticsColumnMapping): boolean {
+  const titleIdx = mapping.title;
+  const dateIdx = mapping.date;
+  const platIdx = mapping.platform;
+  const checkCells = [
+    typeof titleIdx === 'number' ? cols[titleIdx] : undefined,
+    typeof dateIdx === 'number' ? cols[dateIdx] : undefined,
+    typeof platIdx === 'number' ? cols[platIdx] : undefined,
+    cols[0],
+  ].filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
+
+  return checkCells.some((cell) =>
+    /^(total|grand\s*total|subtotal|sum|summary|overall|average|avg|mean|all\s*posts?|all\s*videos?|all\s*content|report\s*total|---+|=+)$/i.test(
+      cell.trim()
+    ) || /^(total|grand\s*total|summary)\s*:/i.test(cell.trim())
+  );
+}
+
+function isAllBlankOrSentinelRow(cols: string[]): boolean {
+  return cols.every((c) => isMissingSentinel(c));
 }
 
 export interface CsvHeaderInspection {
@@ -461,7 +681,12 @@ export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
   if (parsed.length < 2) {
     throw new Error('The CSV file must contain a header row and at least one data row.');
   }
-  const headers = parsed[0];
+  const headerIdx = findHeaderRowIndex(parsed);
+  const tableRows = parsed.slice(headerIdx);
+  if (tableRows.length < 2) {
+    throw new Error('The CSV file must contain a header row and at least one data row.');
+  }
+  const headers = tableRows[0];
   const suggestedMapping: AnalyticsColumnMapping = {};
   (Object.keys(AUTO_COLUMN_ALIASES) as DatasetColumnKey[]).forEach((key) => {
     suggestedMapping[key] = findColumnIndex(headers, AUTO_COLUMN_ALIASES[key]);
@@ -475,6 +700,20 @@ export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
     const norm = headers[viewIdx] ? normalizeHeaderName(headers[viewIdx]) : '';
     if (norm.includes('impression')) {
       suggestedMapping.views = null;
+    }
+  }
+
+  if (typeof suggestedMapping.postTime === 'number') {
+    const ptIdx = suggestedMapping.postTime;
+    const ptNorm = headers[ptIdx] ? normalizeHeaderName(headers[ptIdx]) : '';
+    if (
+      ptIdx === suggestedMapping.watchTimeMinutes ||
+      ptIdx === suggestedMapping.avgViewDurationSec ||
+      ptIdx === suggestedMapping.date ||
+      ptNorm.includes('watch') ||
+      ptNorm.includes('duration')
+    ) {
+      suggestedMapping.postTime = null;
     }
   }
 
@@ -512,16 +751,25 @@ export function inspectCsvHeaders(csvText: string): CsvHeaderInspection {
       (suggestedMapping.reach === null || suggestedMapping.reach === undefined) &&
       (suggestedMapping.impressions === null || suggestedMapping.impressions === undefined));
 
+  const cleanPreviewRows = tableRows
+    .slice(1)
+    .filter(
+      (r) =>
+        !isAllBlankOrSentinelRow(r) &&
+        !isRepeatedHeaderRow(r, headers) &&
+        !isSummaryOrTotalRow(r, suggestedMapping)
+    );
+
   const platformDetection = identifyPlatformFromCsvStructure(
     headers,
-    parsed.slice(1),
+    cleanPreviewRows,
     suggestedMapping
   );
 
   return {
     headers,
-    previewRows: parsed.slice(1, 5),
-    totalDataRows: parsed.length - 1,
+    previewRows: cleanPreviewRows.slice(0, 4),
+    totalDataRows: tableRows.length - 1,
     suggestedMapping,
     missingKeyColumns,
     needsManualMapping,
@@ -560,9 +808,15 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
   const totalReach = rows.reduce((acc, r) => acc + r.reach, 0);
   const totalSaves = rows.reduce((acc, r) => acc + r.saves, 0);
   const totalShares = rows.reduce((acc, r) => acc + r.shares, 0);
-  const avgEngagementRate = Number(
-    (rows.reduce((acc, r) => acc + r.engagementRate, 0) / totalPosts).toFixed(2)
-  );
+  const engEligible = rows.filter((r) => r.reach > 0 || r.views > 0 || (r.impressions ?? 0) > 0);
+  const avgEngagementRate =
+    engEligible.length > 0
+      ? Number(
+          (
+            engEligible.reduce((acc, r) => acc + r.engagementRate, 0) / engEligible.length
+          ).toFixed(2)
+        )
+      : 0;
 
   const sortedByEng = [...rows].sort((a, b) => b.engagementRate - a.engagementRate);
   const bestPostTitle = sortedByEng[0]?.title || '-';
@@ -579,9 +833,18 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
     return Array.from(groups.entries())
       .map(([label, items]) => {
         const posts = items.length;
-        const avgEr = Number(
-          (items.reduce((s, x) => s + x.engagementRate, 0) / posts).toFixed(2)
+        const itemEngEligible = items.filter(
+          (x) => x.reach > 0 || x.views > 0 || (x.impressions ?? 0) > 0
         );
+        const avgEr =
+          itemEngEligible.length > 0
+            ? Number(
+                (
+                  itemEngEligible.reduce((s, x) => s + x.engagementRate, 0) /
+                  itemEngEligible.length
+                ).toFixed(2)
+              )
+            : 0;
         const avgV = Math.round(items.reduce((s, x) => s + x.views, 0) / posts);
         const totalInteractions = items.reduce(
           (s, x) => s + x.likes + x.comments + x.shares + x.saves,
@@ -616,78 +879,405 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
   return { summary, platformBreakdown, formatBreakdown };
 }
 
+interface BuiltRowOutcome {
+  row: AnalyticsRow;
+  missingFields: string[];
+  invalidDate: boolean;
+  malformedCells: number;
+  anomalousMetrics: number;
+  raggedColumns: boolean;
+}
+
 function buildRowFromColumns(
   cols: string[],
   index: number,
+  headersLength: number,
   mapping: AnalyticsColumnMapping,
   presentMetrics: Record<string, boolean>,
   opts?: { fileId?: string; fileName?: string; defaultPlatform?: string }
-): AnalyticsRow {
+): BuiltRowOutcome {
   const getCol = (k: DatasetColumnKey): string | undefined => {
     const idx = mapping[k];
     return typeof idx === 'number' && idx >= 0 && idx < cols.length ? cols[idx] : undefined;
   };
 
-  const rawViews = presentMetrics.views ? toNum(getCol('views')) : 0;
-  const impressions = presentMetrics.impressions ? toOptionalNum(getCol('impressions')) : undefined;
-  const reachRaw = presentMetrics.reach ? toNum(getCol('reach')) : 0;
+  const missingFields: string[] = [];
+  let malformedCells = 0;
+  let anomalousMetrics = 0;
+
+  const trackNum = (
+    key: DatasetColumnKey,
+    parseOpts?: { allowNegative?: boolean; durationUnit?: 'minutes' | 'seconds' }
+  ): number | undefined => {
+    if (!presentMetrics[key]) return undefined;
+    const res = parseNumericCell(getCol(key), parseOpts);
+    if (res.status === 'missing') {
+      missingFields.push(key);
+    } else if (res.status === 'malformed') {
+      missingFields.push(key);
+      malformedCells++;
+    } else if (res.status === 'negative_clamped') {
+      anomalousMetrics++;
+    }
+    return res.value;
+  };
+
+  const rawViewsVal = trackNum('views');
+  const impressions = trackNum('impressions');
+  const reachVal = trackNum('reach');
+  const rawViews = rawViewsVal ?? 0;
+  const reachRaw = reachVal ?? 0;
   const reach = reachRaw > 0 ? reachRaw : rawViews > 0 ? rawViews : impressions ?? 0;
   const views = rawViews > 0 ? rawViews : reachRaw > 0 ? reachRaw : impressions ?? 0;
-  const likes = presentMetrics.likes ? toNum(getCol('likes')) : 0;
-  const comments = presentMetrics.comments ? toNum(getCol('comments')) : 0;
-  const shares = presentMetrics.shares ? toNum(getCol('shares')) : 0;
-  const saves = presentMetrics.saves ? toNum(getCol('saves')) : 0;
-  const clicks = presentMetrics.clicks ? toNum(getCol('clicks')) : 0;
-  const followerGain = presentMetrics.followerGain ? toNum(getCol('followerGain')) : 0;
-  const watchTimeMinutes = presentMetrics.watchTimeMinutes
-    ? toOptionalNum(getCol('watchTimeMinutes'))
+
+  const likes = trackNum('likes') ?? 0;
+  const comments = trackNum('comments') ?? 0;
+  const shares = trackNum('shares') ?? 0;
+  const saves = trackNum('saves') ?? 0;
+  const clicks = trackNum('clicks') ?? 0;
+  const followerGain = trackNum('followerGain', { allowNegative: true }) ?? 0;
+  const watchTimeMinutes = trackNum('watchTimeMinutes', { durationUnit: 'minutes' });
+  const avgViewDurationSec = trackNum('avgViewDurationSec', { durationUnit: 'seconds' });
+  const ctr = trackNum('ctr');
+  const postTime = presentMetrics.postTime
+    ? (() => {
+        const raw = getCol('postTime');
+        if (isMissingSentinel(raw)) {
+          missingFields.push('postTime');
+          return undefined;
+        }
+        return String(raw).trim();
+      })()
     : undefined;
-  const avgViewDurationSec = presentMetrics.avgViewDurationSec
-    ? toOptionalNum(getCol('avgViewDurationSec'))
-    : undefined;
-  const ctr = presentMetrics.ctr ? toOptionalNum(getCol('ctr')) : undefined;
-  const postTime = presentMetrics.postTime ? getCol('postTime')?.trim() || undefined : undefined;
 
   const interactions = likes + comments + shares + saves;
   const denom = reach > 0 ? reach : views > 0 ? views : 0;
-  const engagementRate = denom > 0 ? Number(((interactions / denom) * 100).toFixed(2)) : 0;
+  let engagementRate = denom > 0 ? Number(((interactions / denom) * 100).toFixed(2)) : 0;
+  if (denom > 0 && engagementRate > 100) {
+    // Interactions exceed recorded exposure (counter mismatch or extreme viral edge)
+    anomalousMetrics++;
+  } else if (denom === 0 && interactions > 0) {
+    anomalousMetrics++;
+  }
+  if (!Number.isFinite(engagementRate) || engagementRate < 0) {
+    engagementRate = 0;
+  }
 
-  const rawDate = getCol('date') || '';
-  const normalizedDate = rawDate ? normalizeDateIso(rawDate) : `Row ${index + 1}`;
-  const rawCellPlatform = getCol('platform')?.trim() || '';
-  const canonicalCell = normalizeCanonicalPlatform(rawCellPlatform);
+  const rawDate = presentMetrics.date ? getCol('date')?.trim() || '' : '';
+  const parsedIso = rawDate && !isMissingSentinel(rawDate) ? normalizeDateIso(rawDate) : '';
+  const isMissingDate = presentMetrics.date && (!rawDate || isMissingSentinel(rawDate));
+  const invalidDate = Boolean(presentMetrics.date && rawDate && !isMissingSentinel(rawDate) && !parsedIso);
+  if (isMissingDate) missingFields.push('date');
+  if (invalidDate) malformedCells++;
+  const isSyntheticDate = !parsedIso;
+  const normalizedDate = parsedIso || (invalidDate ? rawDate : `Row ${index + 1}`);
+
+  const rawCellPlatform = presentMetrics.platform ? getCol('platform')?.trim() || '' : '';
+  const missingPlatformCell = presentMetrics.platform && isMissingSentinel(rawCellPlatform);
+  if (missingPlatformCell && !opts?.defaultPlatform) {
+    missingFields.push('platform');
+  }
+  const canonicalCell = missingPlatformCell ? null : normalizeCanonicalPlatform(rawCellPlatform);
   const canonicalDefault = normalizeCanonicalPlatform(opts?.defaultPlatform);
-  const resolvedPlatform = canonicalCell || rawCellPlatform || canonicalDefault || opts?.defaultPlatform?.trim() || 'Unassigned';
+  const resolvedPlatform =
+    canonicalCell ||
+    (!missingPlatformCell ? rawCellPlatform : '') ||
+    canonicalDefault ||
+    opts?.defaultPlatform?.trim() ||
+    'Unassigned';
+
+  const rawFmt = presentMetrics.format ? getCol('format') : undefined;
+  if (presentMetrics.format && isMissingSentinel(rawFmt)) {
+    missingFields.push('format');
+  }
+  const resolvedFormat = normalizeFormatLabel(rawFmt);
+
+  const rawTitle = presentMetrics.title ? getCol('title')?.trim() || '' : '';
+  const missingTitleCell = !rawTitle || isMissingSentinel(rawTitle);
+  if (presentMetrics.title && missingTitleCell) {
+    missingFields.push('title');
+  }
+  const isSyntheticTitle = missingTitleCell;
+  const resolvedTitle = missingTitleCell
+    ? `Post #${index + 1}`
+    : rawTitle.replace(/\s+/g, ' ');
+
+  const raggedColumns = headersLength >= 3 && Math.abs(cols.length - headersLength) >= 2;
+  const hadMalformedCell = malformedCells > 0 || raggedColumns;
 
   return {
-    date: normalizedDate,
-    platform: resolvedPlatform,
-    format: getCol('format')?.trim() || 'Post',
-    title: getCol('title')?.trim() || `Post #${index + 1}`,
-    views,
-    reach,
-    likes,
-    comments,
-    shares,
-    saves,
-    clicks,
-    followerGain,
-    engagementRate,
-    impressions,
-    watchTimeMinutes,
-    avgViewDurationSec,
-    ctr,
-    postTime,
-    ...(opts?.fileId ? { sourceFileId: opts.fileId } : {}),
-    ...(opts?.fileName ? { sourceFileName: opts.fileName } : {}),
-    presentMetrics,
+    row: {
+      date: normalizedDate,
+      platform: resolvedPlatform,
+      format: resolvedFormat,
+      title: resolvedTitle,
+      views,
+      reach,
+      likes,
+      comments,
+      shares,
+      saves,
+      clicks,
+      followerGain,
+      engagementRate,
+      impressions,
+      watchTimeMinutes,
+      avgViewDurationSec,
+      ctr,
+      postTime,
+      ...(opts?.fileId ? { sourceFileId: opts.fileId } : {}),
+      ...(opts?.fileName ? { sourceFileName: opts.fileName } : {}),
+      presentMetrics,
+      ...(missingFields.length > 0 ? { missingFields } : {}),
+      ...(hadMalformedCell ? { hadMalformedCell: true } : {}),
+      ...(isSyntheticDate ? { isSyntheticDate: true } : {}),
+      ...(isSyntheticTitle ? { isSyntheticTitle: true } : {}),
+    },
+    missingFields,
+    invalidDate,
+    malformedCells,
+    anomalousMetrics,
+    raggedColumns,
   };
+}
+
+function rowCompletenessScore(row: AnalyticsRow): number {
+  let score = 0;
+  if (!row.isSyntheticDate && /^\d{4}-\d{2}-\d{2}$/.test(row.date)) score += 20;
+  if (!row.isSyntheticTitle && row.title) score += 20;
+  if (row.platform && row.platform !== 'Unassigned') score += 10;
+  if (row.views > 0) score += 10;
+  if (row.reach > 0) score += 8;
+  if (row.likes + row.comments + row.shares + row.saves > 0) score += 10;
+  if (row.impressions !== undefined) score += 4;
+  if (row.clicks > 0) score += 2;
+  if (row.followerGain !== 0) score += 2;
+  score -= (row.missingFields?.length || 0) * 3;
+  score -= row.hadMalformedCell ? 10 : 0;
+  return score * 100000 + Math.min(99999, row.views + row.likes);
+}
+
+export function deduplicateAnalyticsRows(rows: AnalyticsRow[]): {
+  cleanRows: AnalyticsRow[];
+  duplicatesRemoved: number;
+} {
+  const exactIndexMap = new Map<string, number>();
+  const postSlotMap = new Map<string, number>();
+  const kept: AnalyticsRow[] = [];
+  let duplicatesRemoved = 0;
+
+  for (const row of rows) {
+    const cleanDate =
+      !row.isSyntheticDate && !row.date.startsWith('Row ') ? row.date.trim().toLowerCase() : '';
+    const cleanTitle =
+      !row.isSyntheticTitle && !/^Post #\d+$/i.test(row.title)
+        ? row.title.trim().replace(/\s+/g, ' ').toLowerCase()
+        : '';
+    const cleanPlat = row.platform.trim().toLowerCase();
+    const cleanFmt = row.format.trim().toLowerCase();
+
+    const exactKey = `${cleanDate}|${cleanPlat}|${cleanTitle}|${cleanFmt}|${row.views}|${row.reach}|${row.likes}|${row.comments}|${row.shares}|${row.saves}`;
+    const existingExactIdx = exactIndexMap.get(exactKey);
+    if (existingExactIdx !== undefined) {
+      duplicatesRemoved++;
+      if (rowCompletenessScore(row) > rowCompletenessScore(kept[existingExactIdx])) {
+        kept[existingExactIdx] = row;
+      }
+      continue;
+    }
+
+    // Same-post near-duplicate (identical date + platform + format + title where one copy is sparser or identical)
+    const hasReliablePostIdentity =
+      /^\d{4}-\d{2}-\d{2}$/.test(cleanDate) && cleanTitle.length >= 3;
+    if (hasReliablePostIdentity) {
+      const slotKey = `${cleanDate}|${cleanPlat}|${cleanFmt}|${cleanTitle}`;
+      const existingSlotIdx = postSlotMap.get(slotKey);
+      if (existingSlotIdx !== undefined) {
+        const existing = kept[existingSlotIdx];
+        const oneIsSparse =
+          existing.views === 0 ||
+          row.views === 0 ||
+          (existing.likes === 0 && existing.comments === 0) ||
+          (row.likes === 0 && row.comments === 0);
+        const sameCoreMetrics = existing.views === row.views && existing.likes === row.likes;
+        if (sameCoreMetrics || oneIsSparse) {
+          duplicatesRemoved++;
+          if (rowCompletenessScore(row) > rowCompletenessScore(existing)) {
+            kept[existingSlotIdx] = row;
+          }
+          continue;
+        }
+      }
+      const nextIdx = kept.length;
+      postSlotMap.set(slotKey, nextIdx);
+    }
+
+    exactIndexMap.set(exactKey, kept.length);
+    kept.push(row);
+  }
+
+  return { cleanRows: kept, duplicatesRemoved };
+}
+
+interface RawRowCleaningStats {
+  rawRowCount: number;
+  skippedPreambleRows: number;
+  repeatedHeadersRemoved: number;
+  summaryRowsRemoved: number;
+  blankRowsRemoved: number;
+  malformedRowsCount: number;
+  invalidDateRowsCount: number;
+  anomalousMetricRowsCount: number;
+  rowsWithMissingValues: number;
+  totalMissingCells: number;
+  missingByField: Record<string, number>;
+}
+
+function buildDataQualityReport(
+  cleanRowCount: number,
+  duplicatesRemoved: number,
+  stats: RawRowCleaningStats
+): DatasetQualityReport {
+  const issues: string[] = [];
+  if (stats.skippedPreambleRows > 0) {
+    issues.push(
+      `Skipped ${stats.skippedPreambleRows} export metadata preamble row${stats.skippedPreambleRows === 1 ? '' : 's'} above the column headers.`
+    );
+  }
+  if (duplicatesRemoved > 0) {
+    issues.push(
+      `Removed ${duplicatesRemoved} duplicate or overlapping post row${duplicatesRemoved === 1 ? '' : 's'} while keeping the most complete record.`
+    );
+  }
+  if (stats.repeatedHeadersRemoved > 0) {
+    issues.push(
+      `Removed ${stats.repeatedHeadersRemoved} repeated header row${stats.repeatedHeadersRemoved === 1 ? '' : 's'} found inside the table.`
+    );
+  }
+  if (stats.summaryRowsRemoved > 0) {
+    issues.push(
+      `Excluded ${stats.summaryRowsRemoved} summary/totals/footer row${stats.summaryRowsRemoved === 1 ? '' : 's'} so aggregates are not double-counted.`
+    );
+  }
+  if (stats.blankRowsRemoved > 0) {
+    issues.push(
+      `Filtered ${stats.blankRowsRemoved} empty or placeholder-only row${stats.blankRowsRemoved === 1 ? '' : 's'}.`
+    );
+  }
+  if (stats.rowsWithMissingValues > 0) {
+    const topMissing = Object.entries(stats.missingByField)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([k, count]) => `${k} (${count})`)
+      .join(', ');
+    issues.push(
+      `${stats.rowsWithMissingValues} row${stats.rowsWithMissingValues === 1 ? '' : 's'} contain missing values (${stats.totalMissingCells} empty/N/A cells${topMissing ? `: ${topMissing}` : ''}). Missing exposure rows are excluded from average engagement-rate denominators.`
+    );
+  }
+  if (stats.invalidDateRowsCount > 0) {
+    issues.push(
+      `${stats.invalidDateRowsCount} row${stats.invalidDateRowsCount === 1 ? '' : 's'} had unparseable or invalid dates and are excluded from chronological trend windows.`
+    );
+  }
+  if (stats.malformedRowsCount > 0) {
+    issues.push(
+      `${stats.malformedRowsCount} messy row${stats.malformedRowsCount === 1 ? '' : 's'} had shifted columns or non-numeric text inside metric cells (safely sanitized).`
+    );
+  }
+  if (stats.anomalousMetricRowsCount > 0) {
+    issues.push(
+      `${stats.anomalousMetricRowsCount} row${stats.anomalousMetricRowsCount === 1 ? '' : 's'} showed metric anomalies (negative counts clamped or interactions > recorded reach/views).`
+    );
+  }
+
+  const totalDenominator = Math.max(1, stats.rawRowCount, cleanRowCount);
+  const messRatio =
+    (duplicatesRemoved +
+      stats.repeatedHeadersRemoved +
+      stats.summaryRowsRemoved +
+      stats.blankRowsRemoved +
+      stats.malformedRowsCount * 1.5 +
+      stats.invalidDateRowsCount +
+      stats.rowsWithMissingValues * 0.6) /
+    totalDenominator;
+  const qualityScore = Math.max(15, Math.min(100, Math.round(100 - messRatio * 45)));
+
+  return {
+    rawRowCount: stats.rawRowCount,
+    cleanRowCount,
+    duplicatesRemoved,
+    repeatedHeadersRemoved: stats.repeatedHeadersRemoved,
+    summaryRowsRemoved: stats.summaryRowsRemoved,
+    blankRowsRemoved: stats.blankRowsRemoved,
+    skippedPreambleRows: stats.skippedPreambleRows,
+    malformedRowsCount: stats.malformedRowsCount,
+    rowsWithMissingValues: stats.rowsWithMissingValues,
+    totalMissingCells: stats.totalMissingCells,
+    invalidDateRowsCount: stats.invalidDateRowsCount,
+    anomalousMetricRowsCount: stats.anomalousMetricRowsCount,
+    missingByField: stats.missingByField,
+    qualityScore,
+    issues,
+  };
+}
+
+export function summarizeDataQualityFromRows(
+  rows: AnalyticsRow[],
+  baseQuality?: DatasetQualityReport
+): DatasetQualityReport {
+  const missingByField: Record<string, number> = {};
+  let rowsWithMissingValues = 0;
+  let totalMissingCells = 0;
+  let malformedRowsCount = 0;
+  let invalidDateRowsCount = 0;
+
+  for (const r of rows) {
+    if (r.missingFields && r.missingFields.length > 0) {
+      rowsWithMissingValues++;
+      totalMissingCells += r.missingFields.length;
+      for (const f of r.missingFields) {
+        missingByField[f] = (missingByField[f] || 0) + 1;
+      }
+    }
+    if (r.hadMalformedCell) malformedRowsCount++;
+    if (r.isSyntheticDate || !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) {
+      if (r.presentMetrics?.date) invalidDateRowsCount++;
+    }
+  }
+
+  const stats: RawRowCleaningStats = {
+    rawRowCount: baseQuality?.rawRowCount ?? rows.length,
+    skippedPreambleRows: baseQuality?.skippedPreambleRows ?? 0,
+    repeatedHeadersRemoved: baseQuality?.repeatedHeadersRemoved ?? 0,
+    summaryRowsRemoved: baseQuality?.summaryRowsRemoved ?? 0,
+    blankRowsRemoved: baseQuality?.blankRowsRemoved ?? 0,
+    malformedRowsCount: Math.max(malformedRowsCount, baseQuality?.malformedRowsCount ?? 0),
+    invalidDateRowsCount: Math.max(invalidDateRowsCount, baseQuality?.invalidDateRowsCount ?? 0),
+    anomalousMetricRowsCount: baseQuality?.anomalousMetricRowsCount ?? 0,
+    rowsWithMissingValues: Math.max(rowsWithMissingValues, baseQuality?.rowsWithMissingValues ?? 0),
+    totalMissingCells: Math.max(totalMissingCells, baseQuality?.totalMissingCells ?? 0),
+    missingByField:
+      Object.keys(missingByField).length > 0
+        ? missingByField
+        : baseQuality?.missingByField || {},
+  };
+
+  return buildDataQualityReport(rows.length, baseQuality?.duplicatesRemoved ?? 0, stats);
 }
 
 function finalizeParsedMetadata(
   headers: string[],
   mapping: AnalyticsColumnMapping,
-  rows: AnalyticsRow[],
+  outcomes: BuiltRowOutcome[],
+  rawCleaningStats: Omit<
+    RawRowCleaningStats,
+    | 'malformedRowsCount'
+    | 'invalidDateRowsCount'
+    | 'anomalousMetricRowsCount'
+    | 'rowsWithMissingValues'
+    | 'totalMissingCells'
+    | 'missingByField'
+  >,
   sizeBytes = 0,
   fileId?: string,
   fileName?: string,
@@ -708,11 +1298,49 @@ function finalizeParsedMetadata(
   dateWindow: { earliest: string; latest: string } | null;
   platforms: string[];
   fileMeta: AnalyticsDatasetFile;
+  dataQuality: DatasetQualityReport;
 } {
   const presentMetrics: Record<string, boolean> = {};
   (Object.keys(DATASET_COLUMN_LABELS) as DatasetColumnKey[]).forEach((key) => {
     const idx = mapping[key];
     presentMetrics[key] = typeof idx === 'number' && idx >= 0 && idx < headers.length;
+  });
+
+  const { cleanRows: rows, duplicatesRemoved } = deduplicateAnalyticsRows(
+    outcomes.map((o) => o.row)
+  );
+
+  // Compute missing/malformed stats over unique parsed outcomes & clean rows
+  const missingByField: Record<string, number> = {};
+  let rowsWithMissingValues = 0;
+  let totalMissingCells = 0;
+  let malformedRowsCount = 0;
+  let invalidDateRowsCount = 0;
+  let anomalousMetricRowsCount = 0;
+
+  for (const r of rows) {
+    if (r.missingFields && r.missingFields.length > 0) {
+      rowsWithMissingValues++;
+      totalMissingCells += r.missingFields.length;
+      for (const f of r.missingFields) {
+        missingByField[f] = (missingByField[f] || 0) + 1;
+      }
+    }
+    if (r.hadMalformedCell) malformedRowsCount++;
+  }
+  for (const o of outcomes) {
+    if (o.invalidDate) invalidDateRowsCount++;
+    if (o.anomalousMetrics > 0) anomalousMetricRowsCount++;
+  }
+
+  const dataQuality = buildDataQualityReport(rows.length, duplicatesRemoved, {
+    ...rawCleaningStats,
+    malformedRowsCount,
+    invalidDateRowsCount,
+    anomalousMetricRowsCount,
+    rowsWithMissingValues,
+    totalMissingCells,
+    missingByField,
   });
 
   const platforms = Array.from(
@@ -739,6 +1367,9 @@ function finalizeParsedMetadata(
   if (!assignedPlat && platforms.length === 0) {
     warnings.push('Platform not identified — Select Platform');
   }
+  for (const issue of dataQuality.issues.slice(0, 3)) {
+    warnings.push(issue);
+  }
 
   const validDates = rows
     .map((r) => ({ date: r.date, ts: Date.parse(r.date) }))
@@ -761,7 +1392,7 @@ function finalizeParsedMetadata(
     sizeBytes,
     uploadedAt: new Date().toISOString(),
     rowCount: rows.length,
-    duplicatesRemoved: 0,
+    duplicatesRemoved,
     dateWindow,
     platforms: assignedPlat ? [assignedPlat] : platforms,
     assignedPlatform: assignedPlat,
@@ -779,6 +1410,7 @@ function finalizeParsedMetadata(
     columnMapping: mapping,
     presentMetrics,
     warnings,
+    dataQuality,
   };
 
   return {
@@ -793,6 +1425,7 @@ function finalizeParsedMetadata(
     dateWindow,
     platforms: fileMeta.platforms,
     fileMeta,
+    dataQuality,
   };
 }
 
@@ -809,11 +1442,16 @@ export function parseAnalyticsCsvWithMapping(
     platformIdentificationNote?: string;
   }
 ) {
-  const parsed = parseCsvLines(csvText);
-  if (parsed.length < 2) {
+  const rawParsed = parseCsvLines(csvText);
+  if (rawParsed.length < 2) {
     throw new Error('The CSV file must contain a header row and at least one data row.');
   }
-  const headers = parsed[0];
+  const headerIdx = findHeaderRowIndex(rawParsed);
+  const tableRows = rawParsed.slice(headerIdx);
+  if (tableRows.length < 2) {
+    throw new Error('The CSV file must contain a header row and at least one data row.');
+  }
+  const headers = tableRows[0];
   const inspection = inspectCsvHeaders(csvText);
   const mapping: AnalyticsColumnMapping = opts?.mapping
     ? { ...inspection.suggestedMapping, ...opts.mapping }
@@ -833,23 +1471,48 @@ export function parseAnalyticsCsvWithMapping(
     presentMetrics[key] = typeof idx === 'number' && idx >= 0 && idx < headers.length;
   });
 
-  const rows = parsed
-    .slice(1)
-    .map((cols, index) =>
-      buildRowFromColumns(cols, index, mapping, presentMetrics, {
+  const dataRows = tableRows.slice(1);
+  let repeatedHeadersRemoved = 0;
+  let summaryRowsRemoved = 0;
+  let blankRowsRemoved = 0;
+  const outcomes: BuiltRowOutcome[] = [];
+
+  dataRows.forEach((cols, index) => {
+    if (isAllBlankOrSentinelRow(cols)) {
+      blankRowsRemoved++;
+      return;
+    }
+    if (isRepeatedHeaderRow(cols, headers)) {
+      repeatedHeadersRemoved++;
+      return;
+    }
+    if (isSummaryOrTotalRow(cols, mapping)) {
+      summaryRowsRemoved++;
+      return;
+    }
+    outcomes.push(
+      buildRowFromColumns(cols, index, headers.length, mapping, presentMetrics, {
         ...opts,
         defaultPlatform: resolvedDefault,
       })
     );
+  });
 
-  if (rows.length === 0) {
-    throw new Error('No valid rows found in CSV.');
+  if (outcomes.length === 0) {
+    throw new Error('No valid data rows remained after removing blank, header, or summary rows.');
   }
 
   return finalizeParsedMetadata(
     headers,
     mapping,
-    rows,
+    outcomes,
+    {
+      rawRowCount: dataRows.length,
+      skippedPreambleRows: headerIdx,
+      repeatedHeadersRemoved,
+      summaryRowsRemoved,
+      blankRowsRemoved,
+    },
     opts?.sizeBytes ?? csvText.length,
     opts?.fileId,
     opts?.fileName,
@@ -878,11 +1541,16 @@ export async function parseAnalyticsCsvAsync(
     chunkSize?: number;
   }
 ) {
-  const parsed = parseCsvLines(csvText);
-  if (parsed.length < 2) {
+  const rawParsed = parseCsvLines(csvText);
+  if (rawParsed.length < 2) {
     throw new Error('The CSV file must contain a header row and at least one data row.');
   }
-  const headers = parsed[0];
+  const headerIdx = findHeaderRowIndex(rawParsed);
+  const tableRows = rawParsed.slice(headerIdx);
+  if (tableRows.length < 2) {
+    throw new Error('The CSV file must contain a header row and at least one data row.');
+  }
+  const headers = tableRows[0];
   const inspection = inspectCsvHeaders(csvText);
   const mapping: AnalyticsColumnMapping = opts?.mapping
     ? { ...inspection.suggestedMapping, ...opts.mapping }
@@ -902,15 +1570,31 @@ export async function parseAnalyticsCsvAsync(
     presentMetrics[key] = typeof idx === 'number' && idx >= 0 && idx < headers.length;
   });
 
-  const dataRows = parsed.slice(1);
+  const dataRows = tableRows.slice(1);
   const chunkSize = opts?.chunkSize ?? 400;
-  const rows: AnalyticsRow[] = [];
+  let repeatedHeadersRemoved = 0;
+  let summaryRowsRemoved = 0;
+  let blankRowsRemoved = 0;
+  const outcomes: BuiltRowOutcome[] = [];
 
   for (let start = 0; start < dataRows.length; start += chunkSize) {
     const end = Math.min(dataRows.length, start + chunkSize);
     for (let i = start; i < end; i++) {
-      rows.push(
-        buildRowFromColumns(dataRows[i], i, mapping, presentMetrics, {
+      const cols = dataRows[i];
+      if (isAllBlankOrSentinelRow(cols)) {
+        blankRowsRemoved++;
+        continue;
+      }
+      if (isRepeatedHeaderRow(cols, headers)) {
+        repeatedHeadersRemoved++;
+        continue;
+      }
+      if (isSummaryOrTotalRow(cols, mapping)) {
+        summaryRowsRemoved++;
+        continue;
+      }
+      outcomes.push(
+        buildRowFromColumns(cols, i, headers.length, mapping, presentMetrics, {
           ...opts,
           defaultPlatform: resolvedDefault,
         })
@@ -921,14 +1605,21 @@ export async function parseAnalyticsCsvAsync(
     }
   }
 
-  if (rows.length === 0) {
-    throw new Error('No valid rows found in CSV.');
+  if (outcomes.length === 0) {
+    throw new Error('No valid data rows remained after removing blank, header, or summary rows.');
   }
 
   return finalizeParsedMetadata(
     headers,
     mapping,
-    rows,
+    outcomes,
+    {
+      rawRowCount: dataRows.length,
+      skippedPreambleRows: headerIdx,
+      repeatedHeadersRemoved,
+      summaryRowsRemoved,
+      blankRowsRemoved,
+    },
     opts?.sizeBytes ?? csvText.length,
     opts?.fileId,
     opts?.fileName,
@@ -948,9 +1639,13 @@ export function parseAnalyticsCsv(csvText: string): {
   summary: AnalyticsSummary;
   platformBreakdown: BreakdownMetric[];
   formatBreakdown: BreakdownMetric[];
+  fileMeta: AnalyticsDatasetFile;
+  dataQuality: DatasetQualityReport;
+  warnings: string[];
 } {
-  const { rows, summary, platformBreakdown, formatBreakdown } = parseAnalyticsCsvWithMapping(csvText);
-  return { rows, summary, platformBreakdown, formatBreakdown };
+  const { rows, summary, platformBreakdown, formatBreakdown, fileMeta, dataQuality, warnings } =
+    parseAnalyticsCsvWithMapping(csvText);
+  return { rows, summary, platformBreakdown, formatBreakdown, fileMeta, dataQuality, warnings };
 }
 
 export function mergeAnalyticsDatasets(
@@ -961,37 +1656,33 @@ export function mergeAnalyticsDatasets(
   duplicatesRemoved: number;
   presentMetrics: Record<string, boolean>;
   warnings: string[];
+  dataQuality: DatasetQualityReport;
   summary: AnalyticsSummary;
   platformBreakdown: BreakdownMetric[];
   formatBreakdown: BreakdownMetric[];
   combinedName: string;
 } {
-  const seenKeys = new Set<string>();
-  const mergedRows: AnalyticsRow[] = [];
-  let totalDuplicatesRemoved = 0;
   const combinedWarnings = new Set<string>();
   const combinedPresentMetrics: Record<string, boolean> = {};
+  const allTaggedRows: AnalyticsRow[] = [];
 
-  const updatedFiles: AnalyticsDatasetFile[] = inputs.map(({ file, rows }) => {
-    let fileDuplicates = 0;
-    let keptForFile = 0;
+  let intraFileDuplicates = 0;
+  let totalRawRowCount = 0;
+  let totalRepeatedHeadersRemoved = 0;
+  let totalSummaryRowsRemoved = 0;
+  let totalBlankRowsRemoved = 0;
+  let totalSkippedPreambleRows = 0;
+  let totalAnomalousMetricRowsCount = 0;
 
-    for (const row of rows) {
-      const taggedRow: AnalyticsRow = {
-        ...row,
-        sourceFileId: row.sourceFileId || file.id,
-        sourceFileName: row.sourceFileName || file.fileName,
-      };
-      const dedupKey = `${taggedRow.date.toLowerCase()}|${taggedRow.platform.trim().toLowerCase()}|${taggedRow.title.trim().toLowerCase()}|${taggedRow.views}|${taggedRow.likes}`;
-      if (seenKeys.has(dedupKey)) {
-        fileDuplicates++;
-        totalDuplicatesRemoved++;
-        continue;
-      }
-      seenKeys.add(dedupKey);
-      mergedRows.push(taggedRow);
-      keptForFile++;
-    }
+  for (const { file, rows } of inputs) {
+    const dq = file.dataQuality;
+    intraFileDuplicates += dq?.duplicatesRemoved ?? file.duplicatesRemoved ?? 0;
+    totalRawRowCount += dq?.rawRowCount ?? rows.length;
+    totalRepeatedHeadersRemoved += dq?.repeatedHeadersRemoved ?? 0;
+    totalSummaryRowsRemoved += dq?.summaryRowsRemoved ?? 0;
+    totalBlankRowsRemoved += dq?.blankRowsRemoved ?? 0;
+    totalSkippedPreambleRows += dq?.skippedPreambleRows ?? 0;
+    totalAnomalousMetricRowsCount += dq?.anomalousMetricRowsCount ?? 0;
 
     for (const [k, present] of Object.entries(file.presentMetrics || {})) {
       if (present) combinedPresentMetrics[k] = true;
@@ -1000,12 +1691,18 @@ export function mergeAnalyticsDatasets(
       combinedWarnings.add(`${file.fileName}: ${w}`);
     }
 
-    return {
-      ...file,
-      rowCount: keptForFile,
-      duplicatesRemoved: fileDuplicates,
-    };
-  });
+    for (const row of rows) {
+      allTaggedRows.push({
+        ...row,
+        sourceFileId: row.sourceFileId || file.id,
+        sourceFileName: row.sourceFileName || file.fileName,
+      });
+    }
+  }
+
+  const { cleanRows: mergedRows, duplicatesRemoved: crossFileDuplicates } =
+    deduplicateAnalyticsRows(allTaggedRows);
+  const totalDuplicatesRemoved = intraFileDuplicates + crossFileDuplicates;
 
   // Sort chronologically ascending when valid ISO dates exist
   mergedRows.sort((a, b) => {
@@ -1013,6 +1710,57 @@ export function mergeAnalyticsDatasets(
     const tsB = Date.parse(b.date);
     if (Number.isFinite(tsA) && Number.isFinite(tsB)) return tsA - tsB;
     return 0;
+  });
+
+  const rowsPerFile = new Map<string, number>();
+  for (const r of mergedRows) {
+    if (r.sourceFileId) {
+      rowsPerFile.set(r.sourceFileId, (rowsPerFile.get(r.sourceFileId) || 0) + 1);
+    }
+  }
+
+  const updatedFiles: AnalyticsDatasetFile[] = inputs.map(({ file, rows }) => {
+    const keptForFile = rowsPerFile.get(file.id) ?? rows.length;
+    const crossDroppedForFile = Math.max(0, rows.length - keptForFile);
+    return {
+      ...file,
+      rowCount: keptForFile,
+      duplicatesRemoved: (file.dataQuality?.duplicatesRemoved ?? file.duplicatesRemoved ?? 0) + crossDroppedForFile,
+    };
+  });
+
+  const missingByField: Record<string, number> = {};
+  let rowsWithMissingValues = 0;
+  let totalMissingCells = 0;
+  let malformedRowsCount = 0;
+  let invalidDateRowsCount = 0;
+
+  for (const r of mergedRows) {
+    if (r.missingFields && r.missingFields.length > 0) {
+      rowsWithMissingValues++;
+      totalMissingCells += r.missingFields.length;
+      for (const f of r.missingFields) {
+        missingByField[f] = (missingByField[f] || 0) + 1;
+      }
+    }
+    if (r.hadMalformedCell) malformedRowsCount++;
+    if (r.isSyntheticDate || (r.presentMetrics?.date && !/^\d{4}-\d{2}-\d{2}$/.test(r.date))) {
+      invalidDateRowsCount++;
+    }
+  }
+
+  const dataQuality = buildDataQualityReport(mergedRows.length, totalDuplicatesRemoved, {
+    rawRowCount: Math.max(totalRawRowCount, mergedRows.length + totalDuplicatesRemoved),
+    skippedPreambleRows: totalSkippedPreambleRows,
+    repeatedHeadersRemoved: totalRepeatedHeadersRemoved,
+    summaryRowsRemoved: totalSummaryRowsRemoved,
+    blankRowsRemoved: totalBlankRowsRemoved,
+    malformedRowsCount,
+    invalidDateRowsCount,
+    anomalousMetricRowsCount: totalAnomalousMetricRowsCount,
+    rowsWithMissingValues,
+    totalMissingCells,
+    missingByField,
   });
 
   const { summary, platformBreakdown, formatBreakdown } = summarizeAnalyticsRows(mergedRows);
@@ -1030,6 +1778,7 @@ export function mergeAnalyticsDatasets(
     duplicatesRemoved: totalDuplicatesRemoved,
     presentMetrics: combinedPresentMetrics,
     warnings: Array.from(combinedWarnings),
+    dataQuality,
     summary,
     platformBreakdown,
     formatBreakdown,
@@ -1119,6 +1868,7 @@ export interface CompactCsvPromptPayload {
   weakestPosts: Record<string, unknown>[];
   representativeRows: Record<string, unknown>[];
   periodComparison?: PeriodComparisonSummary | null;
+  dataQuality?: DatasetQualityReport;
   extraContext?: Record<string, unknown>;
 }
 
@@ -1222,6 +1972,9 @@ export function buildCsvPromptContext(
     }
   }
 
+  const extraDq = opts.extraContext?.dataQuality as DatasetQualityReport | undefined;
+  const dataQuality = summarizeDataQualityFromRows(rows, extraDq);
+
   return {
     datasetName: opts.datasetName,
     scopeLabel: opts.scopeLabel,
@@ -1238,6 +1991,7 @@ export function buildCsvPromptContext(
     topPostsByViews: byViewsDesc.slice(0, 10).map(compactRow),
     weakestPosts: byEngDesc.slice(-10).reverse().map(compactRow),
     representativeRows,
+    dataQuality,
     ...(periodComparison ? { periodComparison } : {}),
     ...(opts.extraContext ? { extraContext: opts.extraContext } : {}),
   };
@@ -1369,10 +2123,19 @@ export function computeSinglePlatformDatasetStats(
   const totalInteractions = totalLikes + totalComments + totalShares + totalSaves;
   const hasAnyExposure = hasViews || hasReach || hasImpressions;
   const hasAnyInteraction = hasLikes || hasComments || hasShares || hasSaves;
-  const engagementCalculable = hasAnyExposure && hasAnyInteraction && totalPosts > 0;
+  const engEligibleRows = rows.filter(
+    (r) => r.reach > 0 || r.views > 0 || (r.impressions ?? 0) > 0
+  );
+  const engagementCalculable =
+    hasAnyExposure && hasAnyInteraction && engEligibleRows.length > 0;
 
   const avgEngagementRate = engagementCalculable
-    ? Number((rows.reduce((s, r) => s + r.engagementRate, 0) / totalPosts).toFixed(2))
+    ? Number(
+        (
+          engEligibleRows.reduce((s, r) => s + r.engagementRate, 0) /
+          engEligibleRows.length
+        ).toFixed(2)
+      )
     : 0;
   const avgInteractionsPerPost =
     totalPosts > 0 ? Math.round(totalInteractions / totalPosts) : 0;

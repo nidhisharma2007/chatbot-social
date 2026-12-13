@@ -1,21 +1,22 @@
 import crypto from 'crypto';
-import { GoogleGenAI, Part, ThinkingLevel, Schema } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type Part, type Schema } from '@google/genai';
 import {
-  AiProviderId,
-  CustomAiProviderId,
-  CustomProviderApiFormat,
-  CustomProviderRecord,
+  type AiProviderId,
+  type CustomAiProviderId,
+  type CustomProviderApiFormat,
+  type CustomProviderRecord,
   getCustomProvider,
   getProviderKey,
   getProviderVaultMeta,
+  getServerGeminiKey,
   isCustomProviderId,
   isManagedKeyProvider,
   listCustomProviders,
-  ManagedKeyProviderId,
+  type ManagedKeyProviderId,
   redactSecrets,
   updateProviderTestResult,
-} from './aiVault.js';
-import { BLOOM_MASTER_SYSTEM_PROMPT, IncomingAttachment } from './bloomPrompt.js';
+} from './aiVault.ts';
+import { BLOOM_MASTER_SYSTEM_PROMPT, type IncomingAttachment } from './bloomPrompt.ts';
 
 export type ModelTier = 'default' | 'free' | 'free-tier' | 'paid';
 export type FallbackMode = 'ask' | 'auto_free' | 'off';
@@ -72,12 +73,14 @@ export class AiProviderError extends Error {
   code:
     | 'AUTH_INVALID'
     | 'RATE_LIMIT'
+    | 'QUOTA_EXHAUSTED'
     | 'UNAVAILABLE'
     | 'TIMEOUT'
     | 'UNSUPPORTED_CAPABILITY'
     | 'NOT_CONFIGURED'
     | 'UPSTREAM_ERROR';
   retryable: boolean;
+  retryAfterMs?: number;
 
   constructor(
     message: string,
@@ -85,12 +88,16 @@ export class AiProviderError extends Error {
       statusCode: number;
       code: AiProviderError['code'];
       retryable: boolean;
+      retryAfterMs?: number;
     }
   ) {
     super(redactSecrets(message));
     this.statusCode = opts.statusCode;
     this.code = opts.code;
     this.retryable = opts.retryable;
+    if (typeof opts.retryAfterMs === 'number' && opts.retryAfterMs > 0) {
+      this.retryAfterMs = opts.retryAfterMs;
+    }
   }
 }
 
@@ -319,32 +326,66 @@ function extractUpstreamErrorMessage(rawText: string): string {
   return trimmed;
 }
 
+function parseRetryAfterMs(headerVal: string | null | undefined): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.round(seconds * 1000), 12000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(delta, 12000);
+  }
+  return undefined;
+}
+
 function classifyHttpError(
   status: number,
   rawText: string,
   providerLabel: string,
-  keysToRedact: string[] = []
+  keysToRedact: string[] = [],
+  retryAfterMs?: number
 ): AiProviderError {
   const extracted = extractUpstreamErrorMessage(rawText);
   const cleanText = redactSecrets(extracted || rawText, keysToRedact);
   const lower = cleanText.toLowerCase();
 
-  if (status === 401 || status === 403 || lower.includes('api_key_invalid') || lower.includes('invalid api key') || lower.includes('unauthorized')) {
+  if (status === 401 || status === 403 || lower.includes('api_key_invalid') || lower.includes('invalid api key') || lower.includes('unauthorized') || lower.includes('expired')) {
     return new AiProviderError(
       `${providerLabel} API key was rejected or lacks permission. Please verify the key in AI Providers.`,
       { statusCode: 401, code: 'AUTH_INVALID', retryable: false }
     );
   }
-  if (status === 429 || lower.includes('rate limit') || lower.includes('resource_exhausted') || lower.includes('quota')) {
+  if (
+    lower.includes('insufficient_quota') ||
+    lower.includes('billing') ||
+    lower.includes('credit balance') ||
+    lower.includes('exceeded your current quota')
+  ) {
     return new AiProviderError(
-      `${providerLabel} rate limit or quota reached. Retry shortly or switch to another free model.`,
-      { statusCode: 429, code: 'RATE_LIMIT', retryable: true }
+      `${providerLabel} quota or billing allowance is exhausted on this key. Switch to an alternative provider or add credits.`,
+      { statusCode: 429, code: 'QUOTA_EXHAUSTED', retryable: false, retryAfterMs }
     );
   }
-  if (status === 503 || status === 502 || status === 504 || lower.includes('unavailable') || lower.includes('overloaded') || lower.includes('high demand')) {
+  if (status === 404 || lower.includes('is not found for api version') || lower.includes('model not found') || lower.includes('does not exist')) {
+    return new AiProviderError(
+      `${providerLabel} model is unavailable or not found (${status}). Try retrying or switching to another model.`,
+      { statusCode: 404, code: 'UNAVAILABLE', retryable: false }
+    );
+  }
+  if (status === 429 || lower.includes('rate limit') || lower.includes('resource_exhausted') || lower.includes('too many requests')) {
+    return new AiProviderError(
+      `${providerLabel} rate limit reached. Retrying with backoff or switching to an available alternative.`,
+      { statusCode: 429, code: 'RATE_LIMIT', retryable: true, retryAfterMs }
+    );
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504 || lower.includes('unavailable') || lower.includes('overloaded') || lower.includes('high demand')) {
     return new AiProviderError(
       `${providerLabel} is temporarily overloaded (${status}). You can retry or switch providers.`,
-      { statusCode: 503, code: 'UNAVAILABLE', retryable: true }
+      { statusCode: status >= 500 && status < 600 ? status : 503, code: 'UNAVAILABLE', retryable: true, retryAfterMs }
     );
   }
   if (status === 413 || lower.includes('context length') || lower.includes('too large')) {
@@ -364,9 +405,10 @@ export async function safeReadJsonResponse<T = unknown>(
   providerLabel: string,
   keysToRedact: string[] = []
 ): Promise<T> {
+  const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
   const rawText = await res.text();
   if (!res.ok) {
-    throw classifyHttpError(res.status, rawText, providerLabel, keysToRedact);
+    throw classifyHttpError(res.status, rawText, providerLabel, keysToRedact, retryAfterMs);
   }
   const trimmed = rawText.replace(/^\uFEFF/, '').trim();
   if (!trimmed) {
@@ -744,7 +786,7 @@ export async function testProviderConnection(
 ): Promise<{ ok: boolean; message: string; models?: AiModelInfo[] }> {
   try {
     if (providerId === 'gemini_default') {
-      const envKey = process.env.GEMINI_API_KEY?.trim();
+      const envKey = getServerGeminiKey();
       if (!envKey) {
         return {
           ok: false,
@@ -922,18 +964,24 @@ function buildCustomProviderSummary(custom: CustomProviderRecord): ProviderSumma
 }
 
 export async function getAllProvidersSummary(): Promise<ProviderSummary[]> {
-  const defaultConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const defaultConfigured = Boolean(getServerGeminiKey());
   const customMeta = getProviderVaultMeta('gemini_custom');
   const openrouterMeta = getProviderVaultMeta('openrouter');
   const groqMeta = getProviderVaultMeta('groq');
   const cerebrasMeta = getProviderVaultMeta('cerebras');
 
-  // Pre-warm OpenRouter public catalog cleanly without blocking if offline
+  // Pre-warm OpenRouter public catalog without ever blocking app boot past 900ms
   let openrouterModels =
     dynamicModelCache.get('openrouter')?.models || CURATED_OPENROUTER_FREE_DEFAULTS;
   if (!dynamicModelCache.get('openrouter')) {
     try {
-      openrouterModels = await fetchOpenRouterModels(false);
+      const fetchPromise = fetchOpenRouterModels(false).catch(() => CURATED_OPENROUTER_FREE_DEFAULTS);
+      openrouterModels = await Promise.race([
+        fetchPromise,
+        new Promise<AiModelInfo[]>((resolve) =>
+          setTimeout(() => resolve(CURATED_OPENROUTER_FREE_DEFAULTS), 900)
+        ),
+      ]);
     } catch {
       openrouterModels = CURATED_OPENROUTER_FREE_DEFAULTS;
     }
@@ -1158,6 +1206,81 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Concurrency Limiter, Duplicate Coalescing & Key-Safe Telemetry
+// ---------------------------------------------------------------------------
+const providerActiveCounts = new Map<string, number>();
+const providerWaitQueues = new Map<string, Array<() => void>>();
+const MAX_CONCURRENT_PER_PROVIDER = 4;
+
+async function withProviderConcurrencyLimit<T>(
+  bucketKey: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const current = providerActiveCounts.get(bucketKey) || 0;
+  if (current >= MAX_CONCURRENT_PER_PROVIDER) {
+    await new Promise<void>((resolve) => {
+      const q = providerWaitQueues.get(bucketKey) || [];
+      q.push(resolve);
+      providerWaitQueues.set(bucketKey, q);
+    });
+  }
+  providerActiveCounts.set(bucketKey, (providerActiveCounts.get(bucketKey) || 0) + 1);
+  try {
+    return await operation();
+  } finally {
+    const nextCount = Math.max(0, (providerActiveCounts.get(bucketKey) || 1) - 1);
+    if (nextCount === 0) {
+      providerActiveCounts.delete(bucketKey);
+    } else {
+      providerActiveCounts.set(bucketKey, nextCount);
+    }
+    const q = providerWaitQueues.get(bucketKey);
+    if (q && q.length > 0) {
+      const wake = q.shift();
+      if (q.length === 0) providerWaitQueues.delete(bucketKey);
+      wake?.();
+    }
+  }
+}
+
+const inFlightStructuredRequests = new Map<string, Promise<unknown>>();
+
+function buildRequestSignature(params: {
+  providerId: string;
+  modelId: string;
+  prompt: string;
+  systemInstruction?: string;
+  useSearchGrounding?: boolean;
+  attachments?: IncomingAttachment[];
+}): string {
+  const attSig = (params.attachments || [])
+    .map((a) => `${a.name}:${a.mimeType}:${a.base64Data?.length || 0}:${a.textContent?.length || 0}`)
+    .join('|');
+  return crypto
+    .createHash('sha256')
+    .update(
+      `${params.providerId}::${params.modelId}::${Boolean(params.useSearchGrounding)}::${params.systemInstruction || ''}::${params.prompt}::${attSig}`
+    )
+    .digest('hex');
+}
+
+function logProviderOutcome(info: {
+  kind: 'chat' | 'structured' | 'image';
+  providerId: string;
+  modelId: string;
+  outcome: 'ok' | 'fallback' | 'error';
+  code?: string;
+  latencyMs: number;
+}) {
+  const safeLine = `[BLOOM AI] kind=${info.kind} provider=${info.providerId} model=${info.modelId} outcome=${info.outcome}${info.code ? ` code=${info.code}` : ''} latencyMs=${info.latencyMs}`;
+  if (info.outcome === 'error') {
+    console.warn(safeLine);
+  } else {
+    console.info(safeLine);
+  }
+}
+
 async function withTransientRetry<T>(
   operation: () => Promise<T>,
   opts: {
@@ -1168,7 +1291,7 @@ async function withTransientRetry<T>(
   } = {}
 ): Promise<T> {
   const maxRetries = opts.maxRetries ?? 2;
-  const baseDelayMs = opts.baseDelayMs ?? 450;
+  const baseDelayMs = opts.baseDelayMs ?? 500;
 
   let attempt = 0;
   while (true) {
@@ -1186,9 +1309,15 @@ async function withTransientRetry<T>(
         throw err;
       }
 
-      const isRateLimit = err instanceof AiProviderError && err.code === 'RATE_LIMIT';
+      const providerErr = err instanceof AiProviderError ? err : null;
+      const isRateLimit = providerErr?.code === 'RATE_LIMIT';
       const factor = isRateLimit ? 1.8 : 1;
-      const delay = Math.round(baseDelayMs * Math.pow(2, attempt) * factor + Math.random() * 180);
+      const jitter = Math.round(Math.random() * 240);
+      const expDelay = Math.round(baseDelayMs * Math.pow(2, attempt) * factor + jitter);
+      const delay =
+        typeof providerErr?.retryAfterMs === 'number' && providerErr.retryAfterMs > 0
+          ? Math.max(providerErr.retryAfterMs, expDelay)
+          : expDelay;
       attempt += 1;
       await sleepWithAbort(delay, opts.signal);
     }
@@ -1214,45 +1343,67 @@ export function isModelPaid(providerId: AiProviderId, modelId: string): boolean 
 
 export function getFreeFallbackCandidates(
   excludeProviderId: AiProviderId,
-  requireVision = false
+  requireVision = false,
+  requireBinaryMultimodal = false,
+  excludeModelId?: string
 ): FallbackCandidate[] {
   const candidates: FallbackCandidate[] = [];
+  const pushCandidate = (cand: FallbackCandidate) => {
+    if (cand.providerId === excludeProviderId && cand.modelId === excludeModelId) return;
+    if (candidates.some((c) => c.providerId === cand.providerId && c.modelId === cand.modelId)) return;
+    candidates.push(cand);
+  };
 
-  if (excludeProviderId !== 'gemini_default' && process.env.GEMINI_API_KEY?.trim()) {
-    candidates.push({
-      providerId: 'gemini_default',
-      providerName: 'Default Gemini',
-      modelId: 'gemini-3.5-flash-lite',
-      modelName: 'Gemini 3.5 Flash Lite',
-      tier: 'free-tier',
-    });
+  if (getServerGeminiKey()) {
+    if (excludeProviderId !== 'gemini_default' || excludeModelId !== 'gemini-3.5-flash-lite') {
+      pushCandidate({
+        providerId: 'gemini_default',
+        providerName: 'Default Gemini',
+        modelId: 'gemini-3.5-flash-lite',
+        modelName: 'Gemini 3.5 Flash Lite',
+        tier: 'free-tier',
+      });
+    }
+    if (excludeProviderId !== 'gemini_default' && excludeModelId !== 'gemini-4-hydrogen') {
+      pushCandidate({
+        providerId: 'gemini_default',
+        providerName: 'Default Gemini',
+        modelId: 'gemini-4-hydrogen',
+        modelName: 'Gemini 4 Hydrogen',
+        tier: 'default',
+      });
+    }
   }
 
-  if (excludeProviderId !== 'gemini_custom' && getProviderKey('gemini_custom')) {
-    candidates.push({
-      providerId: 'gemini_custom',
-      providerName: 'Personal Gemini Key',
-      modelId: 'gemini-3.5-flash-lite',
-      modelName: 'Gemini 3.5 Flash Lite',
-      tier: 'free-tier',
-    });
+  if (getProviderKey('gemini_custom')) {
+    if (excludeProviderId !== 'gemini_custom' || excludeModelId !== 'gemini-3.5-flash-lite') {
+      pushCandidate({
+        providerId: 'gemini_custom',
+        providerName: 'Personal Gemini Key',
+        modelId: 'gemini-3.5-flash-lite',
+        modelName: 'Gemini 3.5 Flash Lite',
+        tier: 'free-tier',
+      });
+    }
   }
 
-  if (excludeProviderId !== 'openrouter' && getProviderKey('openrouter')) {
-    candidates.push({
-      providerId: 'openrouter',
-      providerName: 'OpenRouter',
-      modelId: 'openrouter/free',
-      modelName: 'OpenRouter Free Auto-Router',
-      tier: 'free',
-    });
+  if (!requireBinaryMultimodal && getProviderKey('openrouter')) {
+    if (excludeProviderId !== 'openrouter' || excludeModelId !== 'openrouter/free') {
+      pushCandidate({
+        providerId: 'openrouter',
+        providerName: 'OpenRouter',
+        modelId: 'openrouter/free',
+        modelName: 'OpenRouter Free Auto-Router',
+        tier: 'free',
+      });
+    }
   }
 
-  if (!requireVision) {
+  if (!requireVision && !requireBinaryMultimodal) {
     if (excludeProviderId !== 'groq' && getProviderKey('groq')) {
       const groqCached = dynamicModelCache.get('groq')?.models;
       const firstModel = groqCached?.[0] || CURATED_GROQ_DEFAULTS[0];
-      candidates.push({
+      pushCandidate({
         providerId: 'groq',
         providerName: 'Groq LPU',
         modelId: firstModel.id,
@@ -1264,7 +1415,7 @@ export function getFreeFallbackCandidates(
     if (excludeProviderId !== 'cerebras' && getProviderKey('cerebras')) {
       const cerCached = dynamicModelCache.get('cerebras')?.models;
       const firstModel = cerCached?.[0] || CURATED_CEREBRAS_DEFAULTS[0];
-      candidates.push({
+      pushCandidate({
         providerId: 'cerebras',
         providerName: 'Cerebras Inference',
         modelId: firstModel.id,
@@ -1274,7 +1425,23 @@ export function getFreeFallbackCandidates(
     }
   }
 
-  return candidates;
+  for (const custom of listCustomProviders()) {
+    if (custom.id === excludeProviderId && custom.defaultModelId === excludeModelId) continue;
+    if (custom.lastTestOk === false) continue;
+    if (custom.requiresKey && !getProviderKey(custom.id)) continue;
+    const isGemini = custom.apiFormat === 'gemini';
+    if (requireBinaryMultimodal && !isGemini) continue;
+    if (requireVision && !isGemini && !custom.supportsVision) continue;
+    pushCandidate({
+      providerId: custom.id,
+      providerName: custom.name,
+      modelId: custom.defaultModelId,
+      modelName: custom.defaultModelId,
+      tier: 'default',
+    });
+  }
+
+  return candidates.slice(0, 4);
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,9 +1456,10 @@ export function buildGeminiPartsFromAttachments(attachments?: IncomingAttachment
         text: `[Uploaded File: ${file.name} (${file.mimeType})]\n${file.textContent.slice(0, 60000)}`,
       });
     } else if (file.base64Data) {
+      const cleanMime = (file.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
       parts.push({
         inlineData: {
-          mimeType: file.mimeType || 'application/octet-stream',
+          mimeType: cleanMime || 'application/octet-stream',
           data: file.base64Data,
         },
       });
@@ -1354,7 +1522,7 @@ interface ResolvedExecutionTarget {
 
 function resolveExecutionTarget(providerId: AiProviderId, modelId: string): ResolvedExecutionTarget {
   if (providerId === 'gemini_default') {
-    const key = process.env.GEMINI_API_KEY?.trim();
+    const key = getServerGeminiKey();
     if (!key) {
       throw new AiProviderError(
         'Default Gemini API key (GEMINI_API_KEY) is not configured on the server.',
@@ -1489,6 +1657,67 @@ function resolveModelJsonSupport(providerId: AiProviderId, modelId: string): boo
 // ---------------------------------------------------------------------------
 // Unified Streaming Chat Execution
 // ---------------------------------------------------------------------------
+export interface GroundingSourceInfo {
+  title: string;
+  uri: string;
+  domain?: string;
+  publishedDate?: string;
+  retrievedAt?: string;
+  snippet?: string;
+}
+
+function extractDomainFromUri(uri: string): string {
+  try {
+    return new URL(uri).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+function collectGroundingSourcesFromMetadata(
+  metadata: unknown,
+  targetMap: Map<string, GroundingSourceInfo>,
+  retrievedAtIso: string
+): void {
+  if (!metadata || typeof metadata !== 'object') return;
+  const m = metadata as {
+    groundingChunks?: Array<{ web?: { uri?: string; title?: string; publishedDate?: string } }>;
+    groundingSupports?: Array<{ segment?: { text?: string }; groundingChunkIndices?: number[] }>;
+  };
+  const chunks = Array.isArray(m.groundingChunks) ? m.groundingChunks : [];
+  const supports = Array.isArray(m.groundingSupports) ? m.groundingSupports : [];
+  const chunkSnippets = new Map<number, string>();
+  for (const sup of supports) {
+    const segText = typeof sup.segment?.text === 'string' ? sup.segment.text.trim() : '';
+    if (!segText || !Array.isArray(sup.groundingChunkIndices)) continue;
+    for (const idx of sup.groundingChunkIndices) {
+      if (!chunkSnippets.has(idx)) {
+        chunkSnippets.set(idx, segText.slice(0, 180));
+      }
+    }
+  }
+
+  chunks.forEach((gc, idx) => {
+    const uri = gc?.web?.uri;
+    if (!uri) return;
+    const prev = targetMap.get(uri);
+    const domain = extractDomainFromUri(uri);
+    const snippet = chunkSnippets.get(idx) || prev?.snippet;
+    const publishedDate =
+      typeof gc.web?.publishedDate === 'string' && gc.web.publishedDate
+        ? gc.web.publishedDate
+        : prev?.publishedDate;
+    targetMap.set(uri, {
+      title: gc.web?.title || domain || uri,
+      uri,
+      ...(domain ? { domain } : {}),
+      ...(publishedDate ? { publishedDate } : {}),
+      retrievedAt: prev?.retrievedAt || retrievedAtIso,
+      ...(snippet ? { snippet } : {}),
+    });
+  });
+}
+
 export interface StreamChatParams {
   selection: AiSelectionConfig;
   systemInstruction: string;
@@ -1496,9 +1725,10 @@ export interface StreamChatParams {
   userMessage: string;
   attachments: IncomingAttachment[];
   useSearchGrounding: boolean;
+  refererUrl?: string;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
-  onSources?: (sources: { title: string; uri: string }[]) => void;
+  onSources?: (sources: GroundingSourceInfo[]) => void;
   onStatus?: (info: { providerId: AiProviderId; modelId: string; note?: string }) => void;
 }
 
@@ -1544,11 +1774,19 @@ async function runSingleProviderStream(
         },
       });
 
-      const collectedSources = new Map<string, { title: string; uri: string }>();
+      const collectedSources = new Map<string, GroundingSourceInfo>();
+      const retrievedAtIso = new Date().toISOString();
       let usage: AiTokenUsage | undefined;
+      let emittedTextChunks = 0;
+      let lastFinishReason = '';
       for await (const chunk of stream) {
         if (timeoutController.signal.aborted) break;
+        const finishReason = chunk.candidates?.[0]?.finishReason;
+        if (finishReason) {
+          lastFinishReason = String(finishReason);
+        }
         if (chunk.text) {
+          emittedTextChunks += 1;
           params.onChunk(chunk.text);
         }
         if (chunk.usageMetadata) {
@@ -1558,23 +1796,31 @@ async function runSingleProviderStream(
             totalTokens: chunk.usageMetadata.totalTokenCount,
           };
         }
-        const groundingChunks = chunk.candidates?.[0]?.groundingMetadata?.groundingChunks;
-        if (groundingChunks) {
-          for (const gc of groundingChunks) {
-            if (gc.web?.uri) {
-              collectedSources.set(gc.web.uri, {
-                title: gc.web.title || gc.web.uri,
-                uri: gc.web.uri,
-              });
-            }
-          }
-        }
+        collectGroundingSourcesFromMetadata(
+          chunk.candidates?.[0]?.groundingMetadata,
+          collectedSources,
+          retrievedAtIso
+        );
       }
       if (collectedSources.size > 0 && params.onSources) {
         params.onSources(Array.from(collectedSources.values()));
       }
+      if (emittedTextChunks === 0 && !params.signal?.aborted) {
+        const filteredHint =
+          lastFinishReason && /SAFETY|RECITATION|BLOCKLIST|PROHIBITED/i.test(lastFinishReason)
+            ? `Response was filtered (${lastFinishReason}). Try rephrasing your prompt or removing sensitive terms.`
+            : `${target.label} completed without generating text. Please retry or switch models.`;
+        throw new AiProviderError(filteredHint, {
+          statusCode: 502,
+          code: 'UPSTREAM_ERROR',
+          retryable: true,
+        });
+      }
       return usage;
     } catch (err) {
+      if (err instanceof AiProviderError) {
+        throw err;
+      }
       if (params.signal?.aborted) {
         throw new AiProviderError('Generation cancelled by user.', {
           statusCode: 499,
@@ -1624,7 +1870,7 @@ async function runSingleProviderStream(
     headers.Authorization = `Bearer ${apiKey}`;
   }
   if (isOpenRouter) {
-    headers['HTTP-Referer'] = process.env.APP_URL || 'http://localhost:3000';
+    headers['HTTP-Referer'] = params.refererUrl || process.env.APP_URL || 'http://localhost:3000';
     headers['X-Title'] = 'BLOOM Social Media Co-Pilot';
   }
 
@@ -1695,6 +1941,7 @@ async function runSingleProviderStream(
   const decoder = new TextDecoder();
   let buffer = '';
   let sawSseEvent = false;
+  let emittedTextChunks = 0;
   let rawNonSseBuffer = '';
   let usage: AiTokenUsage | undefined;
 
@@ -1715,7 +1962,10 @@ async function runSingleProviderStream(
     }
     try {
       const parsed = JSON.parse(dataStr) as {
-        choices?: Array<{ delta?: { content?: string }; message?: { content?: string } }>;
+        choices?: Array<{
+          delta?: { content?: string | Array<{ text?: string }> };
+          message?: { content?: string | Array<{ text?: string }> };
+        }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         x_groq?: { usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } };
         error?: { message?: string } | string;
@@ -1739,8 +1989,15 @@ async function runSingleProviderStream(
           totalTokens: usageBlock.total_tokens,
         };
       }
-      const delta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
+      const rawDelta = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content;
+      const delta =
+        typeof rawDelta === 'string'
+          ? rawDelta
+          : Array.isArray(rawDelta)
+          ? rawDelta.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+          : '';
       if (delta) {
+        emittedTextChunks += 1;
         params.onChunk(delta);
       }
     } catch (e) {
@@ -1791,6 +2048,13 @@ async function runSingleProviderStream(
     }
   }
 
+  if (emittedTextChunks === 0 && !params.signal?.aborted) {
+    throw new AiProviderError(
+      `${label} ended without returning any message text. Please retry or switch models.`,
+      { statusCode: 502, code: 'UPSTREAM_ERROR', retryable: true }
+    );
+  }
+
   return usage;
 }
 
@@ -1798,9 +2062,11 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
   providerId: AiProviderId;
   modelId: string;
   usage?: AiTokenUsage;
+  groundingFallbackReason?: string;
   usedFallback?: { fromProvider: AiProviderId; fromModel: string; toProvider: AiProviderId; toModel: string; reason: string };
 }> {
   const { providerId, modelId, fallbackMode } = params.selection;
+  const startedAt = Date.now();
   params.onStatus?.({ providerId, modelId });
 
   let emittedAnyChunk = false;
@@ -1813,16 +2079,19 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
   };
 
   try {
-    const usage = await withTransientRetry(
-      () => runSingleProviderStream(providerId, modelId, wrappedParams),
-      {
-        maxRetries: 2,
-        baseDelayMs: 450,
-        signal: params.signal,
-        canRetry: (err) =>
-          !emittedAnyChunk && err instanceof AiProviderError && err.retryable,
-      }
+    const usage = await withProviderConcurrencyLimit(providerId, () =>
+      withTransientRetry(
+        () => runSingleProviderStream(providerId, modelId, wrappedParams),
+        {
+          maxRetries: 2,
+          baseDelayMs: 500,
+          signal: params.signal,
+          canRetry: (err) =>
+            !emittedAnyChunk && err instanceof AiProviderError && err.retryable,
+        }
+      )
     );
+    logProviderOutcome({ kind: 'chat', providerId, modelId, outcome: 'ok', latencyMs: Date.now() - startedAt });
     return { providerId, modelId, usage };
   } catch (err) {
     const primaryErr =
@@ -1834,15 +2103,63 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
             retryable: false,
           });
 
+    // If Live Web Search grounding hit quota/rate-limit or is unsupported on this key, retry without grounding first
+    if (
+      params.useSearchGrounding &&
+      !emittedAnyChunk &&
+      !params.signal?.aborted &&
+      (primaryErr.code === 'RATE_LIMIT' ||
+        primaryErr.code === 'QUOTA_EXHAUSTED' ||
+        primaryErr.code === 'UNSUPPORTED_CAPABILITY' ||
+        primaryErr.code === 'UNAVAILABLE')
+    ) {
+      const groundingReason =
+        'Live Web Search grounding quota is unavailable on this API key — answered from brand & multimodal context without live web sources.';
+      try {
+        params.onStatus?.({
+          providerId,
+          modelId,
+          note: groundingReason,
+        });
+        const usage = await withProviderConcurrencyLimit(providerId, () =>
+          runSingleProviderStream(providerId, modelId, {
+            ...wrappedParams,
+            useSearchGrounding: false,
+          })
+        );
+        logProviderOutcome({ kind: 'chat', providerId, modelId, outcome: 'fallback', code: 'GROUNDING_BYPASS', latencyMs: Date.now() - startedAt });
+        return {
+          providerId,
+          modelId,
+          usage,
+          groundingFallbackReason: groundingReason,
+          usedFallback: {
+            fromProvider: providerId,
+            fromModel: modelId,
+            toProvider: providerId,
+            toModel: modelId,
+            reason: groundingReason,
+          },
+        };
+      } catch {
+        // Fall through to standard free model fallback below
+      }
+    }
+
     const hasImages = params.attachments.some((a) => a.mimeType.startsWith('image/'));
+    const hasBinaryNonImage = params.attachments.some(
+      (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
+    );
     const canTryFallback =
       !emittedAnyChunk &&
       !params.signal?.aborted &&
       fallbackMode === 'auto_free' &&
-      (primaryErr.retryable || primaryErr.code === 'UNSUPPORTED_CAPABILITY');
+      (primaryErr.retryable ||
+        primaryErr.code === 'QUOTA_EXHAUSTED' ||
+        primaryErr.code === 'UNSUPPORTED_CAPABILITY');
 
     if (canTryFallback) {
-      const candidates = getFreeFallbackCandidates(providerId, hasImages);
+      const candidates = getFreeFallbackCandidates(providerId, hasImages, hasBinaryNonImage, modelId);
       for (const cand of candidates) {
         if (isModelPaid(cand.providerId, cand.modelId)) continue;
         try {
@@ -1851,7 +2168,13 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
             modelId: cand.modelId,
             note: `Switched from ${providerId} after: ${primaryErr.message}`,
           });
-          const usage = await runSingleProviderStream(cand.providerId, cand.modelId, wrappedParams);
+          const usage = await withProviderConcurrencyLimit(cand.providerId, () =>
+            runSingleProviderStream(cand.providerId, cand.modelId, {
+              ...wrappedParams,
+              useSearchGrounding: false,
+            })
+          );
+          logProviderOutcome({ kind: 'chat', providerId: cand.providerId, modelId: cand.modelId, outcome: 'fallback', code: primaryErr.code, latencyMs: Date.now() - startedAt });
           return {
             providerId: cand.providerId,
             modelId: cand.modelId,
@@ -1870,6 +2193,7 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
       }
     }
 
+    logProviderOutcome({ kind: 'chat', providerId, modelId, outcome: 'error', code: primaryErr.code, latencyMs: Date.now() - startedAt });
     throw primaryErr;
   }
 }
@@ -1884,6 +2208,8 @@ export interface StructuredGenParams {
   attachments?: IncomingAttachment[];
   geminiSchema: Schema;
   jsonExampleShape: string;
+  useSearchGrounding?: boolean;
+  refererUrl?: string;
   validateAndNormalize?: (raw: unknown) => Record<string, unknown>;
 }
 
@@ -2061,7 +2387,7 @@ async function runSingleStructuredGeneration(
   providerId: AiProviderId,
   modelId: string,
   params: StructuredGenParams
-): Promise<Record<string, unknown>> {
+): Promise<{ data: Record<string, unknown>; sources: GroundingSourceInfo[] }> {
   const target = resolveExecutionTarget(providerId, modelId);
   const sysInstruction = params.systemInstruction || BLOOM_MASTER_SYSTEM_PROMPT;
   const keysToRedact = target.apiKey ? [target.apiKey] : [];
@@ -2069,11 +2395,15 @@ async function runSingleStructuredGeneration(
   if (target.kind === 'gemini') {
     const label = target.label;
     const ai = getCachedGeminiClient(target.apiKey, target.baseUrl);
-    const parts: Part[] = [...buildGeminiPartsFromAttachments(params.attachments), { text: params.prompt }];
+    const useSearch = Boolean(params.useSearchGrounding);
+    const promptText = useSearch
+      ? `${params.prompt}\n\nIMPORTANT OUTPUT FORMAT: Return ONLY a valid raw JSON object matching this exact structure (no markdown fences, no commentary outside JSON):\n${params.jsonExampleShape}`
+      : params.prompt;
+    const parts: Part[] = [...buildGeminiPartsFromAttachments(params.attachments), { text: promptText }];
     const thinkingConfig = getGeminiThinkingConfig(modelId);
 
     const timeoutController = new AbortController();
-    const timer = setTimeout(() => timeoutController.abort(new Error('Gemini generation timed out')), 45000);
+    const timer = setTimeout(() => timeoutController.abort(new Error('Gemini generation timed out')), 55000);
 
     try {
       const response = await ai.models.generateContent({
@@ -2083,8 +2413,12 @@ async function runSingleStructuredGeneration(
           systemInstruction: sysInstruction,
           abortSignal: timeoutController.signal,
           ...(thinkingConfig ? { thinkingConfig } : {}),
-          responseMimeType: 'application/json',
-          responseSchema: params.geminiSchema,
+          ...(useSearch
+            ? { tools: [{ googleSearch: {} }] }
+            : {
+                responseMimeType: 'application/json',
+                responseSchema: params.geminiSchema,
+              }),
         },
       });
 
@@ -2097,8 +2431,21 @@ async function runSingleStructuredGeneration(
         });
       }
 
+      const collectedSources = new Map<string, GroundingSourceInfo>();
+      if (useSearch) {
+        collectGroundingSourcesFromMetadata(
+          response.candidates?.[0]?.groundingMetadata,
+          collectedSources,
+          new Date().toISOString()
+        );
+      }
+
       const parsed = extractJsonObject(rawText, label);
-      return params.validateAndNormalize ? params.validateAndNormalize(parsed) : parsed;
+      const normalized = params.validateAndNormalize ? params.validateAndNormalize(parsed) : parsed;
+      return {
+        data: normalized,
+        sources: Array.from(collectedSources.values()),
+      };
     } catch (err) {
       if (err instanceof AiProviderError) {
         throw err;
@@ -2134,7 +2481,7 @@ async function runSingleStructuredGeneration(
     headers.Authorization = `Bearer ${apiKey}`;
   }
   if (isOpenRouter) {
-    headers['HTTP-Referer'] = process.env.APP_URL || 'http://localhost:3000';
+    headers['HTTP-Referer'] = params.refererUrl || process.env.APP_URL || 'http://localhost:3000';
     headers['X-Title'] = 'BLOOM Social Media Co-Pilot';
   }
 
@@ -2178,13 +2525,14 @@ async function runSingleStructuredGeneration(
   let res = await callCompletion(useResponseFormat);
 
   // If upstream rejects response_format (common on certain OpenRouter/custom models), retry once without it
-  if (!res.ok && useResponseFormat && res.status === 400) {
+  if (!res.ok && useResponseFormat && (res.status === 400 || res.status === 422)) {
     const errText = await res.text();
     const lowerErr = errText.toLowerCase();
     if (
       lowerErr.includes('response_format') ||
       lowerErr.includes('json_object') ||
-      lowerErr.includes('structured_outputs')
+      lowerErr.includes('structured_outputs') ||
+      lowerErr.includes('unsupported')
     ) {
       res = await callCompletion(false);
     } else {
@@ -2193,7 +2541,7 @@ async function runSingleStructuredGeneration(
   }
 
   const data = await safeReadJsonResponse<{
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
     error?: { message?: string } | string;
   }>(res, label, keysToRedact);
 
@@ -2209,8 +2557,14 @@ async function runSingleStructuredGeneration(
     });
   }
 
-  const rawText = data.choices?.[0]?.message?.content;
-  if (typeof rawText !== 'string' || !rawText.trim()) {
+  const rawContent = data.choices?.[0]?.message?.content;
+  const rawText =
+    typeof rawContent === 'string'
+      ? rawContent
+      : Array.isArray(rawContent)
+      ? rawContent.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+      : '';
+  if (!rawText.trim()) {
     throw new AiProviderError(`${label} returned empty model content instead of JSON.`, {
       statusCode: 502,
       code: 'UPSTREAM_ERROR',
@@ -2219,14 +2573,20 @@ async function runSingleStructuredGeneration(
   }
 
   const parsed = extractJsonObject(rawText, label);
-  return params.validateAndNormalize ? params.validateAndNormalize(parsed) : parsed;
+  return {
+    data: params.validateAndNormalize ? params.validateAndNormalize(parsed) : parsed,
+    sources: [],
+  };
 }
 
 export async function executeStructuredGeneration(params: StructuredGenParams): Promise<{
   data: Record<string, unknown>;
+  sources: GroundingSourceInfo[];
+  retrievedAt: string;
   meta: {
     providerId: AiProviderId;
     modelId: string;
+    groundingUnavailableReason?: string;
     usedFallback?: {
       fromProvider: AiProviderId;
       fromModel: string;
@@ -2237,53 +2597,294 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
   };
 }> {
   const { providerId, modelId, fallbackMode } = params.selection;
+  const sig = buildRequestSignature({
+    providerId,
+    modelId,
+    prompt: params.prompt,
+    systemInstruction: params.systemInstruction,
+    useSearchGrounding: params.useSearchGrounding,
+    attachments: params.attachments,
+  });
+
+  const existingInFlight = inFlightStructuredRequests.get(sig);
+  if (existingInFlight) {
+    return (await existingInFlight) as ReturnType<typeof executeStructuredGeneration>;
+  }
+
   const requireVision = Boolean(params.attachments?.some((a) => a.mimeType.startsWith('image/')));
+  const requireBinaryNonImage = Boolean(
+    params.attachments?.some((a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/'))
+  );
+  const startedAt = Date.now();
 
-  try {
-    const data = await withTransientRetry(
-      () => runSingleStructuredGeneration(providerId, modelId, params),
-      { maxRetries: 2, baseDelayMs: 500 }
-    );
-    return { data, meta: { providerId, modelId } };
-  } catch (err) {
-    const primaryErr =
-      err instanceof AiProviderError
-        ? err
-        : new AiProviderError(err instanceof Error ? err.message : 'Generation failed.', {
-            statusCode: 500,
-            code: 'UPSTREAM_ERROR',
-            retryable: false,
-          });
+  const runPromise = (async () => {
+    try {
+      const result = await withProviderConcurrencyLimit(providerId, () =>
+        withTransientRetry(
+          () => runSingleStructuredGeneration(providerId, modelId, params),
+          { maxRetries: 2, baseDelayMs: 500 }
+        )
+      );
+      logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'ok', latencyMs: Date.now() - startedAt });
+      return {
+        data: result.data,
+        sources: result.sources,
+        retrievedAt: new Date().toISOString(),
+        meta: { providerId, modelId },
+      };
+    } catch (err) {
+      const primaryErr =
+        err instanceof AiProviderError
+          ? err
+          : new AiProviderError(err instanceof Error ? err.message : 'Generation failed.', {
+              statusCode: 500,
+              code: 'UPSTREAM_ERROR',
+              retryable: false,
+            });
 
-    if (
-      fallbackMode === 'auto_free' &&
-      (primaryErr.retryable || primaryErr.code === 'UNSUPPORTED_CAPABILITY')
-    ) {
-      const candidates = getFreeFallbackCandidates(providerId, requireVision);
-      for (const cand of candidates) {
-        if (isModelPaid(cand.providerId, cand.modelId)) continue;
+      // If Search Grounding hit quota/rate-limit or is unsupported, retry cleanly without grounding on the same model
+      if (
+        params.useSearchGrounding &&
+        (primaryErr.code === 'RATE_LIMIT' ||
+          primaryErr.code === 'QUOTA_EXHAUSTED' ||
+          primaryErr.code === 'UNSUPPORTED_CAPABILITY' ||
+          primaryErr.code === 'UNAVAILABLE')
+      ) {
+        const groundingReason =
+          'Live Google Search grounding quota is unavailable on this API key; generated structured output without live web citations.';
         try {
-          const data = await runSingleStructuredGeneration(cand.providerId, cand.modelId, params);
+          const result = await withProviderConcurrencyLimit(providerId, () =>
+            runSingleStructuredGeneration(providerId, modelId, {
+              ...params,
+              useSearchGrounding: false,
+            })
+          );
+          logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'fallback', code: 'GROUNDING_BYPASS', latencyMs: Date.now() - startedAt });
           return {
-            data,
+            data: result.data,
+            sources: [],
+            retrievedAt: new Date().toISOString(),
             meta: {
-              providerId: cand.providerId,
-              modelId: cand.modelId,
-              usedFallback: {
-                fromProvider: providerId,
-                fromModel: modelId,
-                toProvider: cand.providerId,
-                toModel: cand.modelId,
-                reason: primaryErr.message,
-              },
+              providerId,
+              modelId,
+              groundingUnavailableReason: groundingReason,
             },
           };
         } catch {
-          // Continue to next candidate
+          // Fall through to model fallback below
         }
       }
-    }
 
-    throw primaryErr;
+      if (
+        fallbackMode === 'auto_free' &&
+        (primaryErr.retryable ||
+          primaryErr.code === 'QUOTA_EXHAUSTED' ||
+          primaryErr.code === 'UNSUPPORTED_CAPABILITY')
+      ) {
+        const candidates = getFreeFallbackCandidates(
+          providerId,
+          requireVision,
+          requireBinaryNonImage,
+          modelId
+        );
+        for (const cand of candidates) {
+          if (isModelPaid(cand.providerId, cand.modelId)) continue;
+          try {
+            const result = await withProviderConcurrencyLimit(cand.providerId, () =>
+              runSingleStructuredGeneration(cand.providerId, cand.modelId, {
+                ...params,
+                useSearchGrounding: false,
+              })
+            );
+            logProviderOutcome({ kind: 'structured', providerId: cand.providerId, modelId: cand.modelId, outcome: 'fallback', code: primaryErr.code, latencyMs: Date.now() - startedAt });
+            return {
+              data: result.data,
+              sources: result.sources,
+              retrievedAt: new Date().toISOString(),
+              meta: {
+                providerId: cand.providerId,
+                modelId: cand.modelId,
+                usedFallback: {
+                  fromProvider: providerId,
+                  fromModel: modelId,
+                  toProvider: cand.providerId,
+                  toModel: cand.modelId,
+                  reason: primaryErr.message,
+                },
+              },
+            };
+          } catch {
+            // Continue to next candidate
+          }
+        }
+      }
+
+      logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'error', code: primaryErr.code, latencyMs: Date.now() - startedAt });
+      throw primaryErr;
+    }
+  })();
+
+  inFlightStructuredRequests.set(sig, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightStructuredRequests.get(sig) === runPromise) {
+      inFlightStructuredRequests.delete(sig);
+    }
   }
+}
+
+const IMAGE_GENERATION_MODEL_CANDIDATES = [
+  'gemini-3.1-flash-lite-image',
+  'gemini-2.5-flash-image',
+] as const;
+
+export async function generateCreativeImage(params: {
+  selection: AiSelectionConfig;
+  prompt: string;
+  aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
+  referenceImageBase64?: string;
+  referenceImageMimeType?: string;
+}): Promise<{
+  generated: boolean;
+  imageDataUrl?: string;
+  mimeType?: string;
+  modelId: string;
+  providerId?: AiProviderId;
+  attemptedModels: string[];
+  errorCode?: string;
+  unavailableReason?: string;
+}> {
+  const startedAt = Date.now();
+  // Collect unique Gemini-compatible targets in priority order
+  const candidateProviders: AiProviderId[] = [];
+  const pushProvider = (pid: AiProviderId) => {
+    if (candidateProviders.includes(pid)) return;
+    try {
+      const t = resolveExecutionTarget(pid, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
+      if (t.kind === 'gemini') candidateProviders.push(pid);
+    } catch {
+      // Skip unconfigured provider
+    }
+  };
+
+  if (
+    params.selection.providerId === 'gemini_custom' ||
+    params.selection.providerId === 'gemini_default' ||
+    isCustomProviderId(params.selection.providerId)
+  ) {
+    pushProvider(params.selection.providerId);
+  }
+  if (params.selection.fallbackMode !== 'off') {
+    pushProvider('gemini_custom');
+    pushProvider('gemini_default');
+  }
+
+  if (candidateProviders.length === 0) {
+    return {
+      generated: false,
+      modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
+      attemptedModels: [],
+      errorCode: 'NOT_CONFIGURED',
+      unavailableReason:
+        'No Gemini API key is configured for AI image generation. Showing interactive HTML/CSS & SVG preview instead.',
+    };
+  }
+
+  const aspectRatio = params.aspectRatio || '1:1';
+  const attemptedModels: string[] = [];
+  let lastErrorCode = 'UPSTREAM_ERROR';
+  let lastReason = 'AI image generation is unavailable right now.';
+
+  for (const providerId of candidateProviders) {
+    const target = resolveExecutionTarget(providerId, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
+    const ai = getCachedGeminiClient(target.apiKey, target.baseUrl);
+    const parts: Part[] = [];
+    if (params.referenceImageBase64 && params.referenceImageMimeType) {
+      parts.push({
+        inlineData: {
+          data: params.referenceImageBase64,
+          mimeType: params.referenceImageMimeType,
+        },
+      });
+    }
+    parts.push({ text: params.prompt });
+
+    for (const imageModelId of IMAGE_GENERATION_MODEL_CANDIDATES) {
+      attemptedModels.push(`${providerId}:${imageModelId}`);
+      const timeoutController = new AbortController();
+      const timer = setTimeout(() => timeoutController.abort(new Error('Image generation timed out')), 35000);
+      try {
+        const response = await withProviderConcurrencyLimit(`img:${providerId}`, () =>
+          ai.models.generateContent({
+            model: imageModelId,
+            contents: { parts },
+            config: {
+              abortSignal: timeoutController.signal,
+              imageConfig: {
+                aspectRatio,
+              },
+            },
+          })
+        );
+
+        const respParts = response.candidates?.[0]?.content?.parts || [];
+        for (const part of respParts) {
+          if ((part as { thought?: boolean }).thought) continue;
+          if (part.inlineData?.data) {
+            const mime = part.inlineData.mimeType || 'image/png';
+            logProviderOutcome({ kind: 'image', providerId, modelId: imageModelId, outcome: 'ok', latencyMs: Date.now() - startedAt });
+            return {
+              generated: true,
+              imageDataUrl: `data:${mime};base64,${part.inlineData.data}`,
+              mimeType: mime,
+              modelId: imageModelId,
+              providerId,
+              attemptedModels,
+            };
+          }
+        }
+        lastErrorCode = 'UPSTREAM_ERROR';
+        lastReason = `${imageModelId} completed without returning image bytes on ${target.label}.`;
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : 'Image generation failed.';
+        const errStatus =
+          typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : 500;
+        const classified = classifyHttpError(errStatus, rawMsg, target.label, target.apiKey ? [target.apiKey] : []);
+        lastErrorCode = classified.code;
+        if (classified.code === 'QUOTA_EXHAUSTED' || classified.code === 'RATE_LIMIT') {
+          lastReason = `${target.label} image generation (${imageModelId}) quota is exhausted or rate-limited.`;
+          // If billing/project quota is exhausted on this provider key, skip other image models on the same exhausted key
+          if (classified.code === 'QUOTA_EXHAUSTED') {
+            clearTimeout(timer);
+            break;
+          }
+        } else {
+          lastReason = classified.message;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  logProviderOutcome({
+    kind: 'image',
+    providerId: candidateProviders[0],
+    modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
+    outcome: 'error',
+    code: lastErrorCode,
+    latencyMs: Date.now() - startedAt,
+  });
+
+  return {
+    generated: false,
+    modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
+    providerId: candidateProviders[0],
+    attemptedModels,
+    errorCode: lastErrorCode,
+    unavailableReason: `${lastReason} Showing editable HTML/CSS & SVG preview instead.`,
+  };
 }

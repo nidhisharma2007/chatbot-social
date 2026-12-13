@@ -1,11 +1,14 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowUpRight,
+  CalendarDays,
   Check,
   CheckSquare,
   Download,
+  Pencil,
   Plus,
+  Save,
   Square,
   Trash2,
   Upload,
@@ -32,6 +35,7 @@ import {
   parseAnalyticsCsvWithMapping,
 } from '../utils/csvAnalytics';
 import { CsvAiPromptPanel } from './CsvAiPromptPanel';
+import { CSV_FILE_ACCEPT } from '../utils/fileHelpers';
 
 interface CalendarViewProps {
   brand: BrandProfile | null;
@@ -79,8 +83,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   onSendItemToStudio,
 }) => {
   const [selectedId, setSelectedId] = useState<string>(calendars[0]?.id || '');
-  const [viewMode, setViewMode] = useState<'timeline' | 'gantt' | 'table'>('timeline');
+  const [viewMode, setViewMode] = useState<'timeline' | 'calendar' | 'gantt' | 'table'>('timeline');
   const [inspectedItem, setInspectedItem] = useState<CalendarItem | null>(null);
+  const [isEditingItem, setIsEditingItem] = useState(false);
+  const [editDraft, setEditDraft] = useState<CalendarItem | null>(null);
+  const [showAddPostForm, setShowAddPostForm] = useState(false);
+  const [newPostDate, setNewPostDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  const [newPostPlatform, setNewPostPlatform] = useState<SocialPlatform>(
+    brand?.preferredPlatforms?.[0] || 'Instagram'
+  );
+  const [newPostFormat, setNewPostFormat] = useState('Carousel');
+  const [newPostPillar, setNewPostPillar] = useState('Education');
+  const [newPostTopic, setNewPostTopic] = useState('');
+  const [newPostHook, setNewPostHook] = useState('');
+  const [newPostDirection, setNewPostDirection] = useState('');
+  const [newPostCaptionBrief, setNewPostCaptionBrief] = useState('');
+  const [newPostCta, setNewPostCta] = useState('');
+  const [newPostTime, setNewPostTime] = useState('10:00 AM');
   const [durationDays, setDurationDays] = useState<7 | 14 | 30>(14);
   const [postsPerWeek, setPostsPerWeek] = useState<number>(5);
   const [startDate, setStartDate] = useState<string>(new Date().toISOString().slice(0, 10));
@@ -106,6 +125,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   // New milestone input for active plan
   const [newMilestoneTitle, setNewMilestoneTitle] = useState('');
   const [newMilestoneDue, setNewMilestoneDue] = useState(startDate);
+
+  useEffect(() => {
+    if (prefillFocus) {
+      setCampaignFocus(prefillFocus);
+    }
+  }, [prefillFocus]);
 
   const selectedBrandReport = reports.find((r) => r.id === selectedCsvReportId) || null;
   const calendarCsvRows = uploadedCampaignCsv?.rows || selectedBrandReport?.rows || [];
@@ -280,6 +305,86 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     }
   };
 
+  const openInspector = (item: CalendarItem, startEditing = false) => {
+    setInspectedItem(item);
+    setEditDraft({ ...item });
+    setIsEditingItem(startEditing);
+  };
+
+  const handleSaveEditedItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePlan || !editDraft || !editDraft.topic.trim()) return;
+    const cleaned: CalendarItem = {
+      ...editDraft,
+      topic: editDraft.topic.trim(),
+      format: editDraft.format.trim() || 'Post',
+      contentPillar: editDraft.contentPillar.trim() || 'Core',
+      hook: editDraft.hook.trim(),
+      creativeDirection: editDraft.creativeDirection.trim(),
+      captionBrief: editDraft.captionBrief.trim(),
+      cta: editDraft.cta.trim(),
+      objective: editDraft.objective.trim() || activePlan.goal,
+      recommendedTime: editDraft.recommendedTime.trim(),
+    };
+    const nextItems = activePlan.items
+      .map((it) => (it.id === cleaned.id ? cleaned : it))
+      .sort((a, b) => a.date.localeCompare(b.date));
+    onUpdateCalendar({ ...activePlan, items: nextItems });
+    setInspectedItem(cleaned);
+    setEditDraft(cleaned);
+    setIsEditingItem(false);
+  };
+
+  const handleDeleteItem = (itemId: string) => {
+    if (!activePlan) return;
+    onUpdateCalendar({
+      ...activePlan,
+      items: activePlan.items.filter((it) => it.id !== itemId),
+    });
+    if (inspectedItem?.id === itemId) {
+      setInspectedItem(null);
+      setEditDraft(null);
+      setIsEditingItem(false);
+    }
+  };
+
+  const handleAddManualPost = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePlan || !newPostTopic.trim()) return;
+    const dayDate = newPostDate || startDate;
+    const parsedDay = new Date(`${dayDate}T00:00:00Z`);
+    const weekday = Number.isNaN(parsedDay.getTime())
+      ? `Day ${activePlan.items.length + 1}`
+      : parsedDay.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' });
+    const created: CalendarItem = {
+      id: `item-${Date.now()}`,
+      date: dayDate,
+      dayLabel: weekday,
+      platform: newPostPlatform,
+      contentPillar: newPostPillar.trim() || 'Core Pillar',
+      topic: newPostTopic.trim(),
+      format: newPostFormat.trim() || 'Post',
+      hook: newPostHook.trim() || 'Lead with clear audience tension or key takeaway.',
+      creativeDirection: newPostDirection.trim() || 'Brand-aligned visual layout.',
+      captionBrief: newPostCaptionBrief.trim() || 'Draft concise platform-native copy.',
+      cta: newPostCta.trim() || 'Save & share',
+      objective: activePlan.goal,
+      recommendedTime: newPostTime.trim() || '10:00 AM',
+      status: 'Planned',
+    };
+    const nextItems = [...activePlan.items, created].sort((a, b) =>
+      a.date.localeCompare(b.date)
+    );
+    onUpdateCalendar({ ...activePlan, items: nextItems });
+    setNewPostTopic('');
+    setNewPostHook('');
+    setNewPostDirection('');
+    setNewPostCaptionBrief('');
+    setNewPostCta('');
+    setShowAddPostForm(false);
+    openInspector(created, false);
+  };
+
   const toggleMilestone = (milestoneId: string) => {
     if (!activePlan) return;
     const current = activePlan.milestones || [];
@@ -316,6 +421,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const exportCsv = () => {
     if (!activePlan) return;
     const headers = [
+      'Campaign Title',
       'Date',
       'Day',
       'Platform',
@@ -331,8 +437,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       'Recommended Time',
     ];
     const escape = (val: string) => `"${String(val || '').replace(/"/g, '""')}"`;
-    const rows = activePlan.items.map((it) =>
+    const sorted = [...activePlan.items].sort((a, b) => a.date.localeCompare(b.date));
+    const rows = sorted.map((it) =>
       [
+        activePlan.title,
         it.date,
         it.dayLabel,
         it.platform,
@@ -360,9 +468,53 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const filteredItems = activePlan
-    ? activePlan.items.filter((it) => platformFilter === 'All' || it.platform === platformFilter)
-    : [];
+  const filteredItems = useMemo(() => {
+    if (!activePlan) return [];
+    return activePlan.items
+      .filter((it) => platformFilter === 'All' || it.platform === platformFilter)
+      .sort((a, b) => a.date.localeCompare(b.date));
+  }, [activePlan, platformFilter]);
+
+  const calendarWeeks = useMemo(() => {
+    if (filteredItems.length === 0) return [];
+    const byDate = new Map<string, CalendarItem[]>();
+    const validDates: number[] = [];
+    for (const it of filteredItems) {
+      const list = byDate.get(it.date) || [];
+      list.push(it);
+      byDate.set(it.date, list);
+      const ts = Date.parse(`${it.date}T00:00:00Z`);
+      if (Number.isFinite(ts)) validDates.push(ts);
+    }
+    if (validDates.length === 0) return [];
+    const minTs = Math.min(...validDates);
+    const maxTs = Math.max(...validDates);
+    const first = new Date(minTs);
+    const dayOfWeek = (first.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+    const gridStartTs = minTs - dayOfWeek * 86400000;
+    const last = new Date(maxTs);
+    const endDow = (last.getUTCDay() + 6) % 7;
+    const gridEndTs = maxTs + (6 - endDow) * 86400000;
+
+    const weeks: { date: string; dayNum: number; monthShort: string; items: CalendarItem[] }[][] = [];
+    let currentWeek: { date: string; dayNum: number; monthShort: string; items: CalendarItem[] }[] = [];
+    for (let ts = gridStartTs; ts <= gridEndTs && weeks.length < 8; ts += 86400000) {
+      const d = new Date(ts);
+      const iso = d.toISOString().slice(0, 10);
+      currentWeek.push({
+        date: iso,
+        dayNum: d.getUTCDate(),
+        monthShort: d.toLocaleDateString('en-US', { month: 'short', timeZone: 'UTC' }),
+        items: byDate.get(iso) || [],
+      });
+      if (currentWeek.length === 7) {
+        weeks.push(currentWeek);
+        currentWeek = [];
+      }
+    }
+    if (currentWeek.length > 0) weeks.push(currentWeek);
+    return weeks;
+  }, [filteredItems]);
 
   const availablePlatformsInPlan = activePlan
     ? Array.from(new Set(activePlan.items.map((it) => it.platform)))
@@ -646,7 +798,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 <span>{uploadedCampaignCsv ? 'Replace CSV(s)' : 'Upload Campaign CSV(s)'}</span>
                 <input
                   type="file"
-                  accept=".csv,.tsv,.txt"
+                  accept={CSV_FILE_ACCEPT}
                   multiple
                   onChange={async (e) => {
                     const files = Array.from(e.target.files || []);
@@ -785,6 +937,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   {(
                     [
                       { id: 'timeline', label: 'Visual Timeline' },
+                      { id: 'calendar', label: 'Calendar Grid' },
                       { id: 'gantt', label: 'Campaign Gantt' },
                       { id: 'table', label: 'Schedule Table' },
                     ] as const
@@ -816,6 +969,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
                 <button
                   type="button"
+                  onClick={() => {
+                    setNewPostDate(activePlan.items[0]?.date || startDate);
+                    setNewPostPlatform(activePlanPlatforms[0] || platforms[0] || 'Instagram');
+                    setShowAddPostForm((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-50/70 px-3 py-1.5 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 dark:bg-cyan-500/15 dark:text-cyan-200 whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Post</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={exportCsv}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-300 dark:hover:border-cyan-400/40 whitespace-nowrap"
                 >
@@ -838,6 +1004,108 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
             </div>
 
+            {showAddPostForm && (
+              <form
+                onSubmit={handleAddManualPost}
+                className="rounded-xl border border-cyan-500/35 bg-cyan-50/40 p-4 space-y-3 text-xs dark:border-cyan-400/25 dark:bg-[#0D1528]"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-display font-semibold text-slate-900 dark:text-slate-100">
+                    Add Scheduled Deliverable to {activePlan.title}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddPostForm(false)}
+                    className="rounded p-1 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                  <input
+                    type="date"
+                    value={newPostDate}
+                    onChange={(e) => setNewPostDate(e.target.value)}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                  <select
+                    value={newPostPlatform}
+                    onChange={(e) => setNewPostPlatform(e.target.value as SocialPlatform)}
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  >
+                    {ALL_PLATFORMS.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={newPostFormat}
+                    onChange={(e) => setNewPostFormat(e.target.value)}
+                    placeholder="Format (e.g., Reel, Carousel)"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={newPostTime}
+                    onChange={(e) => setNewPostTime(e.target.value)}
+                    placeholder="Window (e.g., 10:00 AM)"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <input
+                    type="text"
+                    required
+                    value={newPostTopic}
+                    onChange={(e) => setNewPostTopic(e.target.value)}
+                    placeholder="Post topic / title *"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100 sm:col-span-2"
+                  />
+                  <input
+                    type="text"
+                    value={newPostPillar}
+                    onChange={(e) => setNewPostPillar(e.target.value)}
+                    placeholder="Content pillar"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={newPostHook}
+                    onChange={(e) => setNewPostHook(e.target.value)}
+                    placeholder="Opening hook (optional)"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={newPostCta}
+                    onChange={(e) => setNewPostCta(e.target.value)}
+                    placeholder="Call to action (optional)"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-100"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddPostForm(false)}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-slate-600 dark:border-slate-700 dark:bg-[#060A15] dark:text-slate-300"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!newPostTopic.trim()}
+                    className="rounded-lg bg-cyan-600 px-3.5 py-1.5 font-semibold text-white hover:bg-cyan-500 disabled:opacity-45 dark:bg-cyan-500 dark:text-slate-950"
+                  >
+                    Save Scheduled Post
+                  </button>
+                </div>
+              </form>
+            )}
+
             {/* Ownership Metadata Strip */}
             <div className="grid grid-cols-1 gap-3 border-t border-slate-100 pt-3.5 text-xs sm:grid-cols-3 dark:border-slate-800/80">
               <div>
@@ -858,7 +1126,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
               <div>
                 <span className="font-medium text-slate-500 dark:text-slate-400">
-                  Target Audience
+                  Target Audience (Planning Scope)
                 </span>
                 <p className="mt-1 text-slate-800 dark:text-slate-200">
                   {activePlan.targetAudience || brand?.targetAudience || 'General audience'}
@@ -866,7 +1134,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
               <div>
                 <span className="font-medium text-slate-500 dark:text-slate-400">
-                  Performance Goals & Objective
+                  Campaign Planning Targets (Not Historical CSV Data)
                 </span>
                 <p className="mt-1 text-slate-800 dark:text-slate-200">
                   {activePlan.performanceGoals && activePlan.performanceGoals.length > 0
@@ -1049,14 +1317,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       />
 
                       <motion.div
-                        onClick={() => setInspectedItem(item)}
+                        onClick={() => openInspector(item, false)}
                         whileHover={{ y: -1 }}
                         role="button"
                         tabIndex={0}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
-                            setInspectedItem(item);
+                            openInspector(item, false);
                           }
                         }}
                         className={`cursor-pointer rounded-xl border p-4 backdrop-blur-xl transition-colors ${
@@ -1136,62 +1404,411 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           {inspectedItem.topic}
                         </h4>
                       </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isEditingItem) {
+                              setIsEditingItem(false);
+                            } else {
+                              setEditDraft({ ...inspectedItem });
+                              setIsEditingItem(true);
+                            }
+                          }}
+                          aria-label="Edit deliverable"
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-cyan-600 dark:hover:bg-slate-800"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteItem(inspectedItem.id)}
+                          aria-label="Remove deliverable"
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-rose-500 dark:hover:bg-slate-800"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectedItem(null);
+                            setIsEditingItem(false);
+                          }}
+                          aria-label="Close inspector"
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800"
+                        >
+                          <X className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isEditingItem && editDraft ? (
+                      <form onSubmit={handleSaveEditedItem} className="space-y-2.5 text-xs">
+                        <div className="grid grid-cols-2 gap-2">
+                          <input
+                            type="date"
+                            value={editDraft.date}
+                            onChange={(e) => setEditDraft({ ...editDraft, date: e.target.value })}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-[#0D1528]"
+                          />
+                          <select
+                            value={editDraft.platform}
+                            onChange={(e) =>
+                              setEditDraft({ ...editDraft, platform: e.target.value as SocialPlatform })
+                            }
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                          >
+                            {ALL_PLATFORMS.map((p) => (
+                              <option key={p} value={p}>
+                                {p}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <input
+                            type="text"
+                            value={editDraft.format}
+                            onChange={(e) => setEditDraft({ ...editDraft, format: e.target.value })}
+                            placeholder="Format"
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                          />
+                          <input
+                            type="text"
+                            value={editDraft.recommendedTime}
+                            onChange={(e) =>
+                              setEditDraft({ ...editDraft, recommendedTime: e.target.value })
+                            }
+                            placeholder="Window"
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                          />
+                        </div>
+                        <input
+                          type="text"
+                          required
+                          value={editDraft.topic}
+                          onChange={(e) => setEditDraft({ ...editDraft, topic: e.target.value })}
+                          placeholder="Topic"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <input
+                          type="text"
+                          value={editDraft.hook}
+                          onChange={(e) => setEditDraft({ ...editDraft, hook: e.target.value })}
+                          placeholder="Opening hook"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <textarea
+                          rows={2}
+                          value={editDraft.creativeDirection}
+                          onChange={(e) =>
+                            setEditDraft({ ...editDraft, creativeDirection: e.target.value })
+                          }
+                          placeholder="Creative direction"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <textarea
+                          rows={2}
+                          value={editDraft.captionBrief}
+                          onChange={(e) =>
+                            setEditDraft({ ...editDraft, captionBrief: e.target.value })
+                          }
+                          placeholder="Caption brief"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <input
+                          type="text"
+                          value={editDraft.cta}
+                          onChange={(e) => setEditDraft({ ...editDraft, cta: e.target.value })}
+                          placeholder="Call to action"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setIsEditingItem(false)}
+                            className="rounded-md border border-slate-200 px-3 py-1.5 text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            className="inline-flex items-center gap-1 rounded-md bg-cyan-600 px-3 py-1.5 font-semibold text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950"
+                          >
+                            <Save className="h-3 w-3" />
+                            <span>Save</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <div className="space-y-3 text-sm">
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Opening Hook
+                            </span>
+                            <p className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                              {inspectedItem.hook}
+                            </p>
+                          </div>
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Creative Direction
+                            </span>
+                            <p className="mt-0.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                              {inspectedItem.creativeDirection}
+                            </p>
+                          </div>
+                          <div>
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              Caption / Script Brief
+                            </span>
+                            <p className="mt-0.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                              {inspectedItem.captionBrief}
+                            </p>
+                          </div>
+                          <div className="grid grid-cols-2 gap-3 pt-1">
+                            <div>
+                              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                Call to Action
+                              </span>
+                              <p className="mt-0.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                                {inspectedItem.cta}
+                              </p>
+                            </div>
+                            <div>
+                              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                                Publishing Window
+                              </span>
+                              <p className="mt-0.5 text-xs text-slate-700 dark:text-slate-300">
+                                {inspectedItem.recommendedTime}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="border-t border-slate-100 pt-4 dark:border-slate-800/80">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSendItemToStudio(
+                                `${inspectedItem.topic} — Hook idea: ${inspectedItem.hook}. Direction: ${inspectedItem.creativeDirection}`,
+                                inspectedItem.platform
+                              )
+                            }
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400"
+                          >
+                            <span>Generate Full Script &amp; Hooks in Studio</span>
+                            <ArrowUpRight className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          )}
+
+          {/* Calendar Grid Mode (Chronological 7-Column Grid) */}
+          {viewMode === 'calendar' && (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
+              <div
+                className={`overflow-x-auto rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-4 dark:border-slate-800/90 dark:bg-[#0A101F]/85 ${
+                  inspectedItem ? 'lg:col-span-7' : 'lg:col-span-12'
+                }`}
+              >
+                <div className="mb-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                    <CalendarDays className="h-4 w-4 text-cyan-500" />
+                    <span>Chronological Weekly Grid</span>
+                  </span>
+                  <span>Click any scheduled post card to edit or hand off to Studio</span>
+                </div>
+
+                {calendarWeeks.length === 0 ? (
+                  <p className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                    No valid dated items match the current platform filter.
+                  </p>
+                ) : (
+                  <div className="min-w-[680px]">
+                    <div className="grid grid-cols-7 gap-1.5 pb-1.5 text-center text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                      {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
+                        <div key={d}>{d}</div>
+                      ))}
+                    </div>
+                    <div className="space-y-1.5">
+                      {calendarWeeks.map((week, wIdx) => (
+                        <div key={wIdx} className="grid grid-cols-7 gap-1.5">
+                          {week.map((cell) => (
+                            <div
+                              key={cell.date}
+                              className={`min-h-[104px] rounded-lg border p-2 ${
+                                cell.items.length > 0
+                                  ? 'border-slate-200 bg-slate-50/75 dark:border-slate-800 dark:bg-[#0D1528]/85'
+                                  : 'border-slate-100 bg-white/40 dark:border-slate-800/40 dark:bg-[#060A15]/40'
+                              }`}
+                            >
+                              <p className="font-mono text-[10px] font-medium text-slate-400">
+                                {cell.monthShort} {cell.dayNum}
+                              </p>
+                              <div className="mt-1.5 space-y-1">
+                                {cell.items.map((it) => {
+                                  const selected = inspectedItem?.id === it.id;
+                                  return (
+                                    <button
+                                      key={it.id}
+                                      type="button"
+                                      onClick={() => openInspector(it, false)}
+                                      className={`w-full rounded-md border p-1.5 text-left text-[11px] transition-colors ${
+                                        selected
+                                          ? 'border-cyan-500 bg-cyan-50 dark:border-cyan-400 dark:bg-cyan-500/15'
+                                          : 'border-slate-200 bg-white hover:border-cyan-500/40 dark:border-slate-700 dark:bg-[#0A101F]'
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-1">
+                                        <span className="inline-flex items-center gap-1 font-semibold text-cyan-700 dark:text-cyan-300">
+                                          <PlatformIcon platform={it.platform} size={10} />
+                                          <span className="truncate">{it.format}</span>
+                                        </span>
+                                        <span className="text-[9px] text-slate-400">{it.status}</span>
+                                      </div>
+                                      <p className="mt-0.5 line-clamp-2 font-medium text-slate-800 dark:text-slate-200">
+                                        {it.topic}
+                                      </p>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {inspectedItem && (
+                <div className="sticky top-6 rounded-xl border border-cyan-500/30 bg-white/90 backdrop-blur-xl p-5 space-y-4 lg:col-span-5 dark:border-cyan-400/25 dark:bg-[#0A101F]/92">
+                  <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800/80">
+                    <div>
+                      <p className="flex items-center gap-1.5 font-mono text-xs text-cyan-700 dark:text-cyan-300">
+                        <PlatformIcon platform={inspectedItem.platform} size={13} />
+                        <span>
+                          {inspectedItem.date} · {inspectedItem.platform} · {inspectedItem.format}
+                        </span>
+                      </p>
+                      <h4 className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                        {inspectedItem.topic}
+                      </h4>
+                    </div>
+                    <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => setInspectedItem(null)}
-                        aria-label="Close inspector"
-                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800"
+                        onClick={() => openInspector(inspectedItem, !isEditingItem)}
+                        aria-label="Toggle edit mode"
+                        className="rounded p-1 text-slate-400 hover:text-cyan-600"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteItem(inspectedItem.id)}
+                        aria-label="Remove deliverable"
+                        className="rounded p-1 text-slate-400 hover:text-rose-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInspectedItem(null);
+                          setIsEditingItem(false);
+                        }}
+                        className="rounded p-1 text-slate-400 hover:text-slate-700"
                       >
                         <X className="h-4 w-4" />
                       </button>
                     </div>
+                  </div>
 
-                    <div className="space-y-3 text-sm">
-                      <div>
-                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Opening Hook
-                        </span>
-                        <p className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
-                          {inspectedItem.hook}
-                        </p>
+                  {isEditingItem && editDraft ? (
+                    <form onSubmit={handleSaveEditedItem} className="space-y-2 text-xs">
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="date"
+                          value={editDraft.date}
+                          onChange={(e) => setEditDraft({ ...editDraft, date: e.target.value })}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono dark:border-slate-700 dark:bg-[#0D1528]"
+                        />
+                        <select
+                          value={editDraft.status}
+                          onChange={(e) =>
+                            setEditDraft({
+                              ...editDraft,
+                              status: e.target.value as CalendarItemStatus,
+                            })
+                          }
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                        >
+                          {STATUSES.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                        </select>
                       </div>
-                      <div>
-                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Creative Direction
-                        </span>
-                        <p className="mt-0.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
-                          {inspectedItem.creativeDirection}
-                        </p>
+                      <input
+                        type="text"
+                        required
+                        value={editDraft.topic}
+                        onChange={(e) => setEditDraft({ ...editDraft, topic: e.target.value })}
+                        className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                      />
+                      <input
+                        type="text"
+                        value={editDraft.hook}
+                        onChange={(e) => setEditDraft({ ...editDraft, hook: e.target.value })}
+                        placeholder="Hook"
+                        className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                      />
+                      <textarea
+                        rows={2}
+                        value={editDraft.captionBrief}
+                        onChange={(e) =>
+                          setEditDraft({ ...editDraft, captionBrief: e.target.value })
+                        }
+                        placeholder="Caption brief"
+                        className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-[#0D1528]"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingItem(false)}
+                          className="rounded border border-slate-200 px-2.5 py-1 dark:border-slate-700"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          className="rounded bg-cyan-600 px-3 py-1 font-semibold text-white dark:bg-cyan-500 dark:text-slate-950"
+                        >
+                          Save
+                        </button>
                       </div>
-                      <div>
-                        <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Caption / Script Brief
-                        </span>
-                        <p className="mt-0.5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
-                          {inspectedItem.captionBrief}
-                        </p>
-                      </div>
-                      <div className="grid grid-cols-2 gap-3 pt-1">
-                        <div>
-                          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                            Call to Action
-                          </span>
-                          <p className="mt-0.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                            {inspectedItem.cta}
-                          </p>
-                        </div>
-                        <div>
-                          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                            Publishing Window
-                          </span>
-                          <p className="mt-0.5 text-xs text-slate-700 dark:text-slate-300">
-                            {inspectedItem.recommendedTime}
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-4 dark:border-slate-800/80">
+                    </form>
+                  ) : (
+                    <div className="space-y-2.5 text-xs">
+                      <p className="font-medium text-slate-900 dark:text-slate-100">
+                        Hook: {inspectedItem.hook}
+                      </p>
+                      <p className="text-slate-600 dark:text-slate-300">
+                        {inspectedItem.captionBrief}
+                      </p>
+                      <p className="text-cyan-700 dark:text-cyan-300">
+                        CTA: {inspectedItem.cta} · Window: {inspectedItem.recommendedTime}
+                      </p>
                       <button
                         type="button"
                         onClick={() =>
@@ -1200,15 +1817,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             inspectedItem.platform
                           )
                         }
-                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400"
+                        className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 font-semibold text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950"
                       >
-                        <span>Generate Full Script & Hooks in Studio</span>
+                        <span>Generate Full Script &amp; Hooks in Studio</span>
                         <ArrowUpRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1260,7 +1877,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           }}
                           onClick={() => {
                             setViewMode('timeline');
-                            setInspectedItem(item);
+                            openInspector(item, false);
                           }}
                           className={`absolute top-1 bottom-1 truncate rounded-md px-2 text-left text-[11px] font-medium transition-opacity hover:opacity-90 ${
                             isDone
@@ -1289,7 +1906,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     <th className="px-4 py-3 whitespace-nowrap">Platform & Format</th>
                     <th className="px-4 py-3">Topic, Hook & Direction</th>
                     <th className="px-4 py-3">CTA & Objective</th>
-                    <th className="px-4 py-3 whitespace-nowrap">Status</th>
+                    <th className="px-4 py-3 whitespace-nowrap">Status & Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1334,20 +1951,41 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         <p className="mt-1 text-slate-500 dark:text-slate-400">{item.objective}</p>
                       </td>
                       <td className="px-4 py-4 whitespace-nowrap">
-                        <select
-                          value={item.status}
-                          onChange={(e) =>
-                            updateItemStatus(item.id, e.target.value as CalendarItemStatus)
-                          }
-                          aria-label={`Status for ${item.topic}`}
-                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
-                        >
-                          {STATUSES.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={item.status}
+                            onChange={(e) =>
+                              updateItemStatus(item.id, e.target.value as CalendarItemStatus)
+                            }
+                            aria-label={`Status for ${item.topic}`}
+                            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
+                          >
+                            {STATUSES.map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewMode('timeline');
+                              openInspector(item, true);
+                            }}
+                            aria-label={`Edit ${item.topic}`}
+                            className="rounded border border-slate-200 p-1 text-slate-500 hover:text-cyan-600 dark:border-slate-800"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteItem(item.id)}
+                            aria-label={`Remove ${item.topic}`}
+                            className="rounded border border-slate-200 p-1 text-slate-400 hover:text-rose-500 dark:border-slate-800"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}

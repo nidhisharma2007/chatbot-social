@@ -3,19 +3,26 @@ import { motion } from 'motion/react';
 import {
   BookmarkCheck,
   BookmarkPlus,
+  CalendarPlus,
   Check,
   Copy,
+  ExternalLink,
+  Globe,
   Image as ImageIcon,
   Pause,
   Pencil,
   Play,
+  RefreshCw,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
 import {
   AiSelectionConfig,
   ALL_PLATFORMS,
   AnalysisMode,
   BrandProfile,
+  GroundingSource,
   PlatformContentPack,
   SocialPlatform,
   StudioDeliverable,
@@ -26,17 +33,21 @@ import { PlatformPostVisual } from './PlatformPostVisual';
 import { PlatformIcon } from './PlatformIcon';
 import { BloomCore } from './BloomCore';
 import { safeFetchJson } from '../utils/safeApi';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { fileToAttachment, IMAGE_FILE_ACCEPT } from '../utils/fileHelpers';
 
 interface ContentStudioViewProps {
   brand: BrandProfile | null;
   scopeId: string;
   aiConfig?: AiSelectionConfig;
+  analyticsContext?: string;
   savedDrafts: StudioDraftRecord[];
   onSaveDraft: (draft: StudioDraftRecord) => void;
   onUpdateDraft: (draft: StudioDraftRecord) => void;
   onDeleteDraft: (id: string) => void;
   prefillTopic?: string;
   prefillPlatform?: SocialPlatform | null;
+  onSendToCalendar?: (focus: string) => void;
 }
 
 const OBJECTIVES = [
@@ -70,12 +81,14 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   brand,
   scopeId,
   aiConfig,
+  analyticsContext = '',
   savedDrafts,
   onSaveDraft,
   onUpdateDraft,
   onDeleteDraft,
   prefillTopic,
   prefillPlatform,
+  onSendToCalendar,
 }) => {
   // Independent local platform scope inside Content Studio
   const [studioMode, setStudioMode] = useState<AnalysisMode>(
@@ -98,6 +111,21 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   const [topic, setTopic] = useState(prefillTopic || '');
   const [objective, setObjective] = useState(OBJECTIVES[0]);
   const [durationTarget, setDurationTarget] = useState(DURATIONS[1]);
+  const [conceptsPerPlatform, setConceptsPerPlatform] = useState<number>(1);
+  const [preferredAspectRatio, setPreferredAspectRatio] = useState<
+    '' | '1:1' | '4:5' | '9:16' | '16:9'
+  >('');
+  const [useWebGrounding, setUseWebGrounding] = useState<boolean>(true);
+  const [referenceImage, setReferenceImage] = useState<{
+    name: string;
+    base64Data: string;
+    mimeType: string;
+    previewUrl: string;
+  } | null>(null);
+  const [generatingImageIdx, setGeneratingImageIdx] = useState<number | null>(null);
+  const [studioSources, setStudioSources] = useState<GroundingSource[]>([]);
+  const [retrievedAt, setRetrievedAt] = useState<string>('');
+
   const [isGenerating, setIsGenerating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [result, setResult] = useState<StudioDeliverable | null>(null);
@@ -162,8 +190,29 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     );
   };
 
-  const handleGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleReferencePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMsg('');
+    try {
+      const att = await fileToAttachment(file);
+      if (!att.base64Data || !att.previewUrl) {
+        throw new Error('Please upload an image file (PNG, JPG, WebP, GIF).');
+      }
+      setReferenceImage({
+        name: att.name,
+        base64Data: att.base64Data,
+        mimeType: att.mimeType,
+        previewUrl: att.previewUrl,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load reference image.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const runGeneration = async () => {
     if (!topic.trim() || isGenerating) return;
     setIsGenerating(true);
     setErrorMsg('');
@@ -171,9 +220,13 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     setActiveSceneIdx(0);
     setEditingPackIndex(null);
     setActiveDraftId(null);
+    setStudioSources([]);
+    setRetrievedAt('');
 
     try {
-      const data = await safeFetchJson<StudioDeliverable>(
+      const data = await safeFetchJson<
+        StudioDeliverable & { sources?: GroundingSource[]; retrievedAt?: string }
+      >(
         '/api/bloom/studio',
         {
           method: 'POST',
@@ -186,6 +239,12 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             analysisMode: studioMode,
             focusedPlatform: studioMode === 'individual' ? focusedPlatform : '',
             durationTarget,
+            conceptsPerPlatform,
+            preferredAspectRatio,
+            useWebGrounding,
+            analyticsContext,
+            referenceImageBase64: referenceImage?.base64Data || '',
+            referenceImageMimeType: referenceImage?.mimeType || 'image/jpeg',
             brand,
             aiConfig,
           }),
@@ -193,6 +252,9 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
         'Content generation failed.'
       );
       setResult(data);
+      if (Array.isArray(data.sources)) setStudioSources(data.sources);
+      if (data.retrievedAt) setRetrievedAt(data.retrievedAt);
+
       if (deliverableType === 'video_storyboard') {
         setActiveOutputTab('scripts');
       } else if (deliverableType === 'hooks_seo') {
@@ -204,6 +266,67 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Unable to generate studio pack.');
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runGeneration();
+  };
+
+  const handleGeneratePackImage = async (idx: number) => {
+    if (!result) return;
+    const pack = result.platformPacks[idx];
+    if (!pack || generatingImageIdx !== null) return;
+    setGeneratingImageIdx(idx);
+    try {
+      const promptToUse =
+        pack.imageGenerationPrompt ||
+        `${pack.visualDirection}. Social media creative for ${brand?.name || 'modern brand'} on ${pack.platform}.`;
+      const ratio = pack.aspectRatio || preferredAspectRatio || '4:5';
+      const data = await safeFetchJson<{
+        generated: boolean;
+        imageDataUrl?: string;
+        modelId?: string;
+        unavailableReason?: string;
+      }>(
+        '/api/bloom/generate-image',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: promptToUse,
+            aspectRatio: ratio,
+            referenceImageBase64: referenceImage?.base64Data || '',
+            referenceImageMimeType: referenceImage?.mimeType || 'image/jpeg',
+            aiConfig,
+          }),
+        },
+        'Image generation request failed.'
+      );
+
+      if (data.generated && data.imageDataUrl) {
+        updatePackField(idx, {
+          generatedImageUrl: data.imageDataUrl,
+          generatedImageModel: data.modelId || 'gemini-3.1-flash-lite-image',
+          imageGenerationStatus: 'generated',
+          imageUnavailableReason: undefined,
+        });
+      } else {
+        updatePackField(idx, {
+          imageGenerationStatus: 'preview_only',
+          imageUnavailableReason:
+            data.unavailableReason || 'Configured API key does not support image generation.',
+        });
+      }
+    } catch (err) {
+      updatePackField(idx, {
+        imageGenerationStatus: 'preview_only',
+        imageUnavailableReason:
+          err instanceof Error ? err.message : 'Image generation request failed.',
+      });
+    } finally {
+      setGeneratingImageIdx(null);
     }
   };
 
@@ -292,12 +415,10 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      // Ignore
     }
   };
 
@@ -377,21 +498,95 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
         onSubmit={handleGenerate}
         className="mt-6 rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 space-y-5 dark:border-slate-800/90 dark:bg-[#0A101F]/85"
       >
-        {/* Step 1: Brand Context */}
-        <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#0D1528]/70">
-          <span className="font-semibold text-slate-700 dark:text-slate-300">
-            1. Brand Context:{' '}
-          </span>
-          {brand ? (
-            <span className="font-medium text-cyan-700 dark:text-cyan-300">
-              {brand.name}
-              {brand.voiceTone ? ` · Voice: ${brand.voiceTone}` : ''}
-            </span>
-          ) : (
-            <span className="text-slate-500 dark:text-slate-400">
-              No active brand selected (generating flexible, brand-agnostic assets)
-            </span>
-          )}
+        {/* Step 1: Creative Context Engine Inputs */}
+        <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3.5 text-xs space-y-3 dark:border-slate-800 dark:bg-[#0D1528]/70">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                1. Creative Context Engine:{' '}
+              </span>
+              {brand ? (
+                <span className="font-medium text-cyan-700 dark:text-cyan-300">
+                  {brand.name}
+                  {brand.voiceTone ? ` · Voice: ${brand.voiceTone}` : ''}
+                </span>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">
+                  No active brand selected (brand-agnostic mode)
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {brand?.colorPalette && brand.colorPalette.length > 0 && (
+                <div className="flex items-center gap-1" title="Brand color palette connected">
+                  {brand.colorPalette.slice(0, 4).map((hex) => (
+                    <span
+                      key={hex}
+                      className="h-3.5 w-3.5 rounded-full border border-white/60 shadow-xs"
+                      style={{ backgroundColor: hex }}
+                    />
+                  ))}
+                </div>
+              )}
+              <span
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                  analyticsContext
+                    ? 'border-emerald-500/35 bg-emerald-50 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/10 dark:text-emerald-300'
+                    : 'border-slate-200 bg-white text-slate-500 dark:border-slate-700 dark:bg-[#0A101F] dark:text-slate-400'
+                }`}
+              >
+                {analyticsContext ? 'Verified Analytics Linked' : 'No Analytics CSV'}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1 border-t border-slate-200/70 dark:border-slate-800">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:border-cyan-500/40 dark:border-slate-700 dark:bg-[#0A101F] dark:text-slate-200">
+              <Upload className="h-3.5 w-3.5 text-cyan-500" />
+              <span>{referenceImage ? 'Change Product/Ref Photo' : 'Upload Product / Reference Photo'}</span>
+              <input
+                type="file"
+                accept={IMAGE_FILE_ACCEPT}
+                onChange={handleReferencePhotoUpload}
+                className="sr-only"
+              />
+            </label>
+
+            {referenceImage && (
+              <div className="inline-flex items-center gap-2 rounded-lg border border-cyan-500/35 bg-cyan-50/70 px-2 py-1 dark:border-cyan-400/30 dark:bg-cyan-500/10">
+                <img
+                  src={referenceImage.previewUrl}
+                  alt={referenceImage.name}
+                  className="h-6 w-6 rounded object-cover"
+                />
+                <span className="max-w-[140px] truncate text-[11px] font-medium text-cyan-900 dark:text-cyan-200">
+                  {referenceImage.name}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReferenceImage(null)}
+                  aria-label="Remove reference image"
+                  className="text-slate-500 hover:text-rose-500"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setUseWebGrounding((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                useWebGrounding
+                  ? 'border-cyan-500/50 bg-cyan-50 text-cyan-800 dark:border-cyan-400/40 dark:bg-cyan-500/15 dark:text-cyan-200'
+                  : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-[#0A101F] dark:text-slate-400'
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>Live Web Trends: {useWebGrounding ? 'On (Gemini)' : 'Off'}</span>
+            </button>
+          </div>
         </div>
 
         {/* Step 2 & 3: Format + Single/Multi-Platform Focus */}
@@ -509,13 +704,13 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             rows={2}
             value={topic}
             onChange={(e) => setTopic(e.target.value)}
-            placeholder="e.g., 3 costly workflow mistakes teams make and how our product simplifies the process"
+            placeholder="e.g., 3 costly hydration mistakes outdoor commuters make — and how our insulated bottle fixes them"
             className="w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
             required
           />
         </div>
 
-        <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
               Primary Objective
@@ -547,6 +742,40 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                   {d}
                 </option>
               ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Concepts Per Platform
+            </label>
+            <select
+              value={conceptsPerPlatform}
+              onChange={(e) => setConceptsPerPlatform(Number(e.target.value))}
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+            >
+              <option value={1}>1 concept / platform</option>
+              <option value={2}>2 concepts / platform</option>
+              <option value={3}>3 concepts / platform</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Visual Aspect Ratio
+            </label>
+            <select
+              value={preferredAspectRatio}
+              onChange={(e) =>
+                setPreferredAspectRatio(e.target.value as '' | '1:1' | '4:5' | '9:16' | '16:9')
+              }
+              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+            >
+              <option value="">Platform Native (Auto)</option>
+              <option value="1:1">1:1 Square</option>
+              <option value="4:5">4:5 Portrait Feed</option>
+              <option value="9:16">9:16 Vertical</option>
+              <option value="16:9">16:9 Landscape</option>
             </select>
           </div>
         </div>
@@ -621,29 +850,73 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             </div>
 
             {result && (
-              <button
-                type="button"
-                onClick={handleSaveCurrentDraft}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                  activeDraftId
-                    ? 'border border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300'
-                    : 'bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950'
-                }`}
-              >
-                {activeDraftId ? (
-                  <>
-                    <BookmarkCheck className="h-3.5 w-3.5" />
-                    <span>Saved (Auto-Syncing Edits)</span>
-                  </>
-                ) : (
-                  <>
-                    <BookmarkPlus className="h-3.5 w-3.5" />
-                    <span>Save Draft</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={runGeneration}
+                  disabled={isGenerating}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-cyan-500/40 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
+                >
+                  <RefreshCw className="h-3.5 w-3.5 text-cyan-500" />
+                  <span>Regenerate Pack</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveCurrentDraft}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    activeDraftId
+                      ? 'border border-emerald-500/40 bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300'
+                      : 'bg-cyan-600 text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950'
+                  }`}
+                >
+                  {activeDraftId ? (
+                    <>
+                      <BookmarkCheck className="h-3.5 w-3.5" />
+                      <span>Saved (Auto-Syncing Edits)</span>
+                    </>
+                  ) : (
+                    <>
+                      <BookmarkPlus className="h-3.5 w-3.5" />
+                      <span>Save Draft</span>
+                    </>
+                  )}
+                </button>
+              </div>
             )}
           </div>
+
+          {result && studioSources.length > 0 && (
+            <div className="rounded-xl border border-cyan-500/25 bg-cyan-50/40 p-3.5 text-xs dark:border-cyan-400/20 dark:bg-cyan-500/10">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-800 dark:text-cyan-200">
+                  <Globe className="h-3.5 w-3.5" />
+                  Live Trend Sources Cited
+                </span>
+                {retrievedAt && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Retrieved {new Date(retrievedAt).toLocaleString()}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {studioSources.map((src, i) => (
+                  <a
+                    key={i}
+                    href={src.uri}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 rounded-md border border-cyan-500/30 bg-white px-2.5 py-1 text-[11px] font-medium text-cyan-800 hover:border-cyan-500 dark:border-cyan-400/25 dark:bg-[#0A101F] dark:text-cyan-200"
+                  >
+                    <span className="max-w-[200px] truncate">{src.title || src.domain}</span>
+                    {src.domain && (
+                      <span className="text-slate-400">({src.domain})</span>
+                    )}
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Organized Output Tabs */}
           <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100/90 p-1 w-fit dark:bg-[#060A15]">
@@ -686,13 +959,14 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             })}
           </div>
 
-          {/* Tab 1: Platform-Specific Content & Post Drafts (with Inline Edit) */}
+          {/* Tab 1: Platform-Specific Content & Post Drafts (with Inline Edit & Creative Context) */}
           {activeOutputTab === 'drafts' && result && (
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
               {platformPacks.map((pack, idx) => {
                 const fullCopy = `${pack.hook}\n\n${pack.body}\n\n${pack.cta}\n\n${(pack.hashtags || []).join(' ')}`;
                 const key = `pack-${idx}`;
                 const isEditing = editingPackIndex === idx;
+                const packSources = pack.trendSources || studioSources;
                 return (
                   <motion.div
                     key={key}
@@ -702,14 +976,36 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                     className="flex flex-col justify-between rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 dark:border-slate-800/90 dark:bg-[#0A101F]/85"
                   >
                     <div>
-                      <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800/80">
-                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                          <PlatformIcon platform={pack.platform} size={15} />
-                          <span className="font-semibold text-slate-900 dark:text-slate-100">
-                            {pack.platform} · {pack.format} Draft
-                          </span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800/80">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                            <PlatformIcon platform={pack.platform} size={15} />
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              {pack.platform} · {pack.format}
+                            </span>
+                          </div>
+                          {pack.creativeTitle && (
+                            <p className="mt-1 truncate text-xs font-medium text-cyan-700 dark:text-cyan-300">
+                              {pack.creativeTitle}
+                            </p>
+                          )}
                         </div>
-                        <div className="flex items-center gap-1">
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onSendToCalendar && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSendToCalendar(
+                                  `${pack.platform} (${pack.format}): ${pack.creativeTitle || pack.hook} — ${pack.cta}`
+                                )
+                              }
+                              title="Send concept to Campaign Plan"
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-600 hover:bg-slate-100 hover:text-cyan-700 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-cyan-300"
+                            >
+                              <CalendarPlus className="h-3 w-3" />
+                              <span>Plan</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => setEditingPackIndex(isEditing ? null : idx)}
@@ -779,6 +1075,32 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                           </div>
                           <div>
                             <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Visual Headline / Overlay Copy
+                            </label>
+                            <input
+                              type="text"
+                              value={pack.visualHeadline || pack.hook}
+                              onChange={(e) =>
+                                updatePackField(idx, { visualHeadline: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                              Image-Generation Prompt
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={pack.imageGenerationPrompt || ''}
+                              onChange={(e) =>
+                                updatePackField(idx, { imageGenerationPrompt: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
                               Hashtags (space-separated)
                             </label>
                             <input
@@ -798,6 +1120,27 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                         </div>
                       ) : (
                         <div className="mt-4 space-y-3 text-sm">
+                          {(pack.creativeObjective || pack.audienceInsight) && (
+                            <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 text-xs space-y-1.5 dark:border-slate-800 dark:bg-[#0D1528]/60">
+                              {pack.creativeObjective && (
+                                <p className="text-slate-700 dark:text-slate-300">
+                                  <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                    Objective:{' '}
+                                  </span>
+                                  {pack.creativeObjective}
+                                </p>
+                              )}
+                              {pack.audienceInsight && (
+                                <p className="text-slate-600 dark:text-slate-400">
+                                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                    Audience Insight:{' '}
+                                  </span>
+                                  {pack.audienceInsight}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
                           <div>
                             <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
                               Opening Hook
@@ -823,18 +1166,98 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                             <p className="mt-0.5 text-slate-800 dark:text-slate-200">{pack.cta}</p>
                           </div>
 
-                          <div>
-                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                              Visual Presentation
-                            </span>
-                            <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                          <div className="rounded-lg border border-slate-200/80 bg-slate-50/60 p-3 text-xs space-y-1.5 dark:border-slate-800 dark:bg-[#0D1528]/50">
+                            <p className="text-slate-700 dark:text-slate-300">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                Visual Direction:{' '}
+                              </span>
                               {pack.visualDirection}
                             </p>
+                            {pack.compositionInstructions && (
+                              <p className="text-slate-600 dark:text-slate-400">
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                  Composition:{' '}
+                                </span>
+                                {pack.compositionInstructions}
+                              </p>
+                            )}
+                            {pack.colorTypographySpec && (
+                              <p className="text-slate-600 dark:text-slate-400">
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                  Colour & Type:{' '}
+                                </span>
+                                {pack.colorTypographySpec}
+                              </p>
+                            )}
+                            {pack.whyItFitsPlatform && (
+                              <p className="text-slate-600 dark:text-slate-400">
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                  Why it fits {pack.platform}:{' '}
+                                </span>
+                                {pack.whyItFitsPlatform}
+                              </p>
+                            )}
                           </div>
+
+                          {pack.imageGenerationPrompt && (
+                            <div className="rounded-lg border border-slate-200 bg-white/80 p-3 text-xs dark:border-slate-800 dark:bg-[#060A15]">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                  Image-Generation Prompt
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    copyText(`img-prompt-${idx}`, pack.imageGenerationPrompt || '')
+                                  }
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-700 hover:underline dark:text-cyan-300"
+                                >
+                                  {copiedKey === `img-prompt-${idx}` ? (
+                                    <>
+                                      <Check className="h-3 w-3" />
+                                      <span>Copied</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>Copy Prompt</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                              <p className="mt-1 leading-relaxed text-slate-600 dark:text-slate-400">
+                                {pack.imageGenerationPrompt}
+                              </p>
+                            </div>
+                          )}
 
                           {includeVisuals && (
                             <div className="pt-2">
-                              <PlatformPostVisual pack={pack} brand={brand} />
+                              <PlatformPostVisual
+                                pack={pack}
+                                brand={brand}
+                                onUpdatePack={(patch) => updatePackField(idx, patch)}
+                                onGenerateImage={() => handleGeneratePackImage(idx)}
+                                isGeneratingImage={generatingImageIdx === idx}
+                              />
+                            </div>
+                          )}
+
+                          {packSources.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                              <span className="font-medium">Trend refs:</span>
+                              {packSources.slice(0, 3).map((src, sIdx) => (
+                                <a
+                                  key={sIdx}
+                                  href={src.uri}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-cyan-700 hover:underline dark:text-cyan-300"
+                                >
+                                  <span>{src.domain || src.title}</span>
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                </a>
+                              ))}
                             </div>
                           )}
                         </div>

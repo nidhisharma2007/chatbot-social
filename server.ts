@@ -1,12 +1,13 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Type } from '@google/genai';
 import {
-  AiProviderId,
-  CustomAiProviderId,
-  CustomProviderApiFormat,
+  type AiProviderId,
+  type CustomAiProviderId,
+  type CustomProviderApiFormat,
   getCustomProvider,
   getProviderKey,
   isCustomProviderId,
@@ -17,42 +18,44 @@ import {
   saveProviderKey,
   upsertCustomProvider,
   validateCustomBaseUrl,
-} from './server/aiVault.js';
+} from './server/aiVault.ts';
 import {
   BLOOM_MASTER_SYSTEM_PROMPT,
-  ComparisonBrandInput,
+  type ComparisonBrandInput,
   formatAnalysisScopeDirective,
   formatBrandContext,
   formatComparisonBrandsDirective,
-  IncomingAttachment,
-  IncomingBrand,
-} from './server/bloomPrompt.js';
+  type IncomingAttachment,
+  type IncomingBrand,
+} from './server/bloomPrompt.ts';
 import {
   AiProviderError,
-  AiSelectionConfig,
+  type AiSelectionConfig,
   executeStreamingChat,
   executeStructuredGeneration,
-  FallbackMode,
+  type FallbackMode,
   fetchOpenAiCompatibleModels,
   fetchOpenRouterModels,
   GEMINI_CUSTOM_MODELS,
   GEMINI_DEFAULT_MODELS,
+  generateCreativeImage,
   getAllProvidersSummary,
   getFreeFallbackCandidates,
   testCustomEndpointConfig,
   testProviderConnection,
-} from './server/aiProviders.js';
+} from './server/aiProviders.ts';
 import {
   validateAnalyticsInsightsResult,
   validateCalendarResult,
   validateCompetitorIntelResult,
   validateCsvPromptResult,
+  validatePlatformPlaybookResult,
   validatePostDeepDiveResult,
   validateQuickPostsResult,
   validateStudioResult,
   validateVisualAuditResult,
   verifyCsvPromptResponseAgainstContext,
-} from './server/bloomSchemas.js';
+} from './server/bloomSchemas.ts';
 
 dotenv.config();
 
@@ -62,21 +65,24 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '35mb', strict: false }));
+app.use(express.json({ limit: '50mb', strict: false }));
 
-// Catch malformed JSON request bodies before Express emits HTML error pages
+// Catch oversized or malformed JSON request bodies before Express emits HTML error pages
 app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-  if (
-    err instanceof SyntaxError &&
-    typeof err === 'object' &&
-    err !== null &&
-    'status' in err &&
-    (err as { status?: number }).status === 400
-  ) {
-    return res.status(400).json({
-      error: 'Invalid JSON request payload.',
-      code: 'INVALID_JSON',
-    });
+  if (typeof err === 'object' && err !== null) {
+    const errObj = err as { status?: number; type?: string };
+    if (errObj.type === 'entity.too.large' || errObj.status === 413) {
+      return res.status(413).json({
+        error: 'Uploaded attachment payload exceeded the server request limit. Try smaller or fewer files at once.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    if (err instanceof SyntaxError && errObj.status === 400) {
+      return res.status(400).json({
+        error: 'Invalid JSON request payload.',
+        code: 'INVALID_JSON',
+      });
+    }
   }
   return next(err);
 });
@@ -148,7 +154,7 @@ function sendAiJsonError(
   const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
   const fallbackCandidates =
     selection.fallbackMode !== 'off'
-      ? getFreeFallbackCandidates(selection.providerId, requireVision)
+      ? getFreeFallbackCandidates(selection.providerId, requireVision, false, selection.modelId)
       : [];
 
   return res.status(statusCode).json({
@@ -157,6 +163,17 @@ function sendAiJsonError(
     canFallback: fallbackCandidates.length > 0,
     fallbackCandidates,
   });
+}
+
+function getRequestReferer(req: Request): string | undefined {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && origin.startsWith('http')) return origin;
+  const host = req.get('host');
+  if (host) {
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
+    return `${proto}://${host}`;
+  }
+  return process.env.APP_URL;
 }
 
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -258,7 +275,10 @@ app.post('/api/bloom/providers/test', async (req: Request, res: Response) => {
     providerId,
     typeof apiKey === 'string' && apiKey.trim() ? apiKey.trim() : undefined
   );
-  return res.status(result.ok ? 200 : 400).json(result);
+  return res.status(result.ok ? 200 : 400).json({
+    ...result,
+    ...(result.ok ? {} : { error: result.message }),
+  });
 });
 
 app.post('/api/bloom/providers/custom', async (req: Request, res: Response) => {
@@ -455,7 +475,7 @@ app.post('/api/bloom/chat', async (req: Request, res: Response) => {
       ? (body.brand as IncomingBrand)
       : null;
   const comparisonBrands = Array.isArray(body.comparisonBrands)
-    ? (body.comparisonBrands as ComparisonBrandInput[])
+    ? (body.comparisonBrands as ComparisonBrandInput[]).slice(0, 4)
     : [];
   const analyticsContext = typeof body.analyticsContext === 'string' ? body.analyticsContext : '';
   const useSearchGrounding = Boolean(body.useSearchGrounding);
@@ -490,7 +510,16 @@ Active Modes: Strategy, Creator (listing whichever of Strategy, Creator, Analyst
 Then leave a blank line and deliver your full response.`;
 
   const abortController = new AbortController();
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
   res.on('close', () => {
+    stopHeartbeat();
     if (!res.writableEnded) {
       abortController.abort();
     }
@@ -501,6 +530,12 @@ Then leave a blank line and deliver your full response.`;
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+
+  heartbeatTimer = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15000);
 
   const writeEvent = (payload: Record<string, unknown>) => {
     if (!res.writableEnded) {
@@ -524,6 +559,7 @@ Then leave a blank line and deliver your full response.`;
       userMessage,
       attachments,
       useSearchGrounding: useSearchGrounding && isGeminiProvider,
+      refererUrl: getRequestReferer(req),
       signal: abortController.signal,
       onStatus: (info) => {
         writeEvent({ type: 'status', ...info });
@@ -557,9 +593,12 @@ Then leave a blank line and deliver your full response.`;
     );
     const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
     const hasImages = attachments.some((a) => a.mimeType.startsWith('image/'));
+    const hasBinaryNonImage = attachments.some(
+      (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
+    );
     const fallbackCandidates =
       selection.fallbackMode !== 'off'
-        ? getFreeFallbackCandidates(selection.providerId, hasImages)
+        ? getFreeFallbackCandidates(selection.providerId, hasImages, hasBinaryNonImage, selection.modelId)
         : [];
 
     writeEvent({
@@ -570,6 +609,8 @@ Then leave a blank line and deliver your full response.`;
       fallbackCandidates,
     });
     res.end();
+  } finally {
+    stopHeartbeat();
   }
 });
 
@@ -600,17 +641,44 @@ app.post('/api/bloom/visual-audit', async (req: Request, res: Response) => {
     const prompt = `Analyze this uploaded visual creative for ${targetPlatform}.
 User Context / Objective: ${contextNotes || 'General social media performance and creative effectiveness audit.'}
 ${formatBrandContext(brand)}
-Examine only what is visibly present in the image. Do not assume an attractive design automatically produces high engagement. Provide an honest, actionable Creative Director and Computer Vision audit plus a concrete redesigned creative direction.`;
+Examine ONLY what is visibly present in the image.
+Score the 4 creative pillars on a 1–10 subjective creative scale (1 = weak, 10 = standout):
+1. thumbstop: Scroll-stop & first-frame hook power
+2. compositionHierarchy: Composition, focal point & visual hierarchy
+3. colorTypography: Colour contrast, readability & typography
+4. brandFit: Brand consistency & audience fit
+CRITICAL: Explicitly keep subjective creative craft scores separate from measured engagement or real performance metrics. Do not claim an attractive design guarantees engagement. Provide actionable platformImprovements tailored specifically to ${targetPlatform}, plus a detailed imageGenerationPrompt ready to feed into Content Studio or an image generator.`;
+
+    const pillarSchema = {
+      type: Type.OBJECT,
+      properties: {
+        score: { type: Type.NUMBER },
+        explanation: { type: Type.STRING },
+      },
+      required: ['score', 'explanation'],
+    };
 
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
+      refererUrl: getRequestReferer(req),
       attachments: [{ name: 'creative', mimeType, kind: 'image', base64Data: imageBase64 }],
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
           creativeType: { type: Type.STRING },
           overallEvaluation: { type: Type.STRING },
+          subjectiveScoringDisclaimer: { type: Type.STRING },
+          pillarScores: {
+            type: Type.OBJECT,
+            properties: {
+              thumbstop: pillarSchema,
+              compositionHierarchy: pillarSchema,
+              colorTypography: pillarSchema,
+              brandFit: pillarSchema,
+            },
+            required: ['thumbstop', 'compositionHierarchy', 'colorTypography', 'brandFit'],
+          },
           composition: {
             type: Type.OBJECT,
             properties: {
@@ -647,8 +715,10 @@ Examine only what is visibly present in the image. Do not assume an attractive d
           },
           strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
           weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+          platformImprovements: { type: Type.ARRAY, items: { type: Type.STRING } },
           improvementOpportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
           recommendedChanges: { type: Type.ARRAY, items: { type: Type.STRING } },
+          imageGenerationPrompt: { type: Type.STRING },
           redesignedDirection: {
             type: Type.OBJECT,
             properties: {
@@ -676,18 +746,22 @@ Examine only what is visibly present in the image. Do not assume an attractive d
         required: [
           'creativeType',
           'overallEvaluation',
+          'subjectiveScoringDisclaimer',
+          'pillarScores',
           'composition',
           'design',
           'marketingEffectiveness',
           'strengths',
           'weaknesses',
+          'platformImprovements',
           'improvementOpportunities',
           'recommendedChanges',
+          'imageGenerationPrompt',
           'redesignedDirection',
         ],
       },
       jsonExampleShape:
-        '{"creativeType":"","overallEvaluation":"","composition":{"subjectPlacement":"","framing":"","visualHierarchy":"","background":"","lightingContrast":"","balanceNegativeSpace":""},"design":{"colorPalette":"","typographyReadability":"","brandingConsistency":"","layout":""},"marketingEffectiveness":{"firstImpression":"","attentionPotential":"","messageClarity":"","audienceRelevance":"","visualStorytelling":"","ctaVisibility":""},"strengths":[""],"weaknesses":[""],"improvementOpportunities":[""],"recommendedChanges":[""],"redesignedDirection":{"conceptTitle":"","creativeDirection":"","compositionLayout":"","colorPalette":"","typography":"","textOverlay":"","visualStorytelling":"","editingNotes":""}}',
+        '{"creativeType":"","overallEvaluation":"","subjectiveScoringDisclaimer":"Subjective creative craft score only — not measured performance.","pillarScores":{"thumbstop":{"score":7,"explanation":""},"compositionHierarchy":{"score":7,"explanation":""},"colorTypography":{"score":7,"explanation":""},"brandFit":{"score":7,"explanation":""}},"composition":{"subjectPlacement":"","framing":"","visualHierarchy":"","background":"","lightingContrast":"","balanceNegativeSpace":""},"design":{"colorPalette":"","typographyReadability":"","brandingConsistency":"","layout":""},"marketingEffectiveness":{"firstImpression":"","attentionPotential":"","messageClarity":"","audienceRelevance":"","visualStorytelling":"","ctaVisibility":""},"strengths":[""],"weaknesses":[""],"platformImprovements":[""],"improvementOpportunities":[""],"recommendedChanges":[""],"imageGenerationPrompt":"","redesignedDirection":{"conceptTitle":"","creativeDirection":"","compositionLayout":"","colorPalette":"","typography":"","textOverlay":"","visualStorytelling":"","editingNotes":""}}',
       validateAndNormalize: validateVisualAuditResult,
     });
 
@@ -698,40 +772,78 @@ Examine only what is visibly present in the image. Do not assume an attractive d
 });
 
 // ---------------------------------------------------------------------------
-// 3. Content Generation & Storyboard Studio
+// 3. Content Generation & Storyboard Studio (with Creative Context Engine)
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/studio', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
-  try {
-    const bodyObj = (req.body || {}) as Record<string, unknown>;
-    const topic = typeof bodyObj.topic === 'string' ? bodyObj.topic : '';
-    const objective =
-      typeof bodyObj.objective === 'string' && bodyObj.objective.trim()
-        ? bodyObj.objective
-        : 'Engagement & Reach';
-    const deliverableType =
-      bodyObj.deliverableType === 'video_storyboard' || bodyObj.deliverableType === 'hooks_seo'
-        ? bodyObj.deliverableType
-        : 'multi_platform_pack';
-    const rawPlatforms = Array.isArray(bodyObj.platforms)
-      ? bodyObj.platforms.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-      : [];
-    const platforms = rawPlatforms.length > 0 ? rawPlatforms : ['Instagram', 'TikTok'];
-    const analysisMode = bodyObj.analysisMode === 'individual' ? 'individual' : 'cross';
-    const focusedPlatform =
-      typeof bodyObj.focusedPlatform === 'string' ? bodyObj.focusedPlatform : '';
-    const durationTarget =
-      typeof bodyObj.durationTarget === 'string' && bodyObj.durationTarget.trim()
-        ? bodyObj.durationTarget
-        : '45 seconds';
-    const brand =
-      bodyObj.brand && typeof bodyObj.brand === 'object' && !Array.isArray(bodyObj.brand)
-        ? (bodyObj.brand as IncomingBrand)
-        : null;
+  const bodyObj = (req.body || {}) as Record<string, unknown>;
+  const topic = typeof bodyObj.topic === 'string' ? bodyObj.topic : '';
+  const objective =
+    typeof bodyObj.objective === 'string' && bodyObj.objective.trim()
+      ? bodyObj.objective
+      : 'Engagement & Reach';
+  const deliverableType =
+    bodyObj.deliverableType === 'video_storyboard' || bodyObj.deliverableType === 'hooks_seo'
+      ? bodyObj.deliverableType
+      : 'multi_platform_pack';
+  const rawPlatforms = Array.isArray(bodyObj.platforms)
+    ? bodyObj.platforms.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : [];
+  const platforms = rawPlatforms.length > 0 ? rawPlatforms : ['Instagram', 'TikTok'];
+  const analysisMode = bodyObj.analysisMode === 'individual' ? 'individual' : 'cross';
+  const focusedPlatform =
+    typeof bodyObj.focusedPlatform === 'string' ? bodyObj.focusedPlatform : '';
+  const durationTarget =
+    typeof bodyObj.durationTarget === 'string' && bodyObj.durationTarget.trim()
+      ? bodyObj.durationTarget
+      : '45 seconds';
+  const analyticsContext =
+    typeof bodyObj.analyticsContext === 'string' ? bodyObj.analyticsContext.trim() : '';
+  const conceptsPerPlatform =
+    typeof bodyObj.conceptsPerPlatform === 'number' && Number.isFinite(bodyObj.conceptsPerPlatform)
+      ? Math.max(1, Math.min(3, Math.round(bodyObj.conceptsPerPlatform)))
+      : 1;
+  const preferredAspectRatio =
+    typeof bodyObj.preferredAspectRatio === 'string' &&
+    ['1:1', '4:5', '9:16', '16:9'].includes(bodyObj.preferredAspectRatio)
+      ? bodyObj.preferredAspectRatio
+      : '';
+  const useWebGrounding = Boolean(bodyObj.useWebGrounding);
+  const referenceImageBase64 =
+    typeof bodyObj.referenceImageBase64 === 'string' ? bodyObj.referenceImageBase64 : '';
+  const referenceImageMimeType =
+    typeof bodyObj.referenceImageMimeType === 'string' &&
+    bodyObj.referenceImageMimeType.startsWith('image/')
+      ? bodyObj.referenceImageMimeType
+      : 'image/jpeg';
+  const brand =
+    bodyObj.brand && typeof bodyObj.brand === 'object' && !Array.isArray(bodyObj.brand)
+      ? (bodyObj.brand as IncomingBrand)
+      : null;
 
-    if (!topic.trim()) {
-      return res.status(400).json({ error: 'Please describe a topic, product, or campaign concept.' });
-    }
+  if (!topic.trim()) {
+    return res.status(400).json({ error: 'Please describe a topic, product, or campaign concept.' });
+  }
+
+  const attachments: IncomingAttachment[] = referenceImageBase64
+    ? [
+        {
+          name: 'product-or-creative-reference',
+          mimeType: referenceImageMimeType,
+          kind: 'image',
+          base64Data: referenceImageBase64,
+        },
+      ]
+    : [];
+
+  try {
+    const customCfg = isCustomProviderId(selection.providerId)
+      ? getCustomProvider(selection.providerId)
+      : null;
+    const isGeminiProvider =
+      selection.providerId === 'gemini_default' ||
+      selection.providerId === 'gemini_custom' ||
+      customCfg?.apiFormat === 'gemini';
 
     const effectivePlatforms =
       analysisMode === 'individual' && focusedPlatform ? [focusedPlatform] : platforms;
@@ -741,24 +853,46 @@ app.post('/api/bloom/studio', async (req: Request, res: Response) => {
       effectivePlatforms
     );
 
-    const prompt = `Create a complete Content Studio production pack.
+    const analyticsBlock = analyticsContext
+      ? `\nVERIFIED ANALYTICS CONTEXT (top formats & posts from uploaded CSV):\n${analyticsContext.slice(0, 2600)}\nUse these verified winning patterns to shape hooks and formats.`
+      : '';
+    const refImageBlock = referenceImageBase64
+      ? '\nPRODUCT / CREATIVE REFERENCE IMAGE ATTACHED: Reference specific visual details, materials, colors, and mood from the uploaded product/reference photo in every visualDirection and imageGenerationPrompt.'
+      : '';
+
+    const prompt = `Create a rich, production-ready Content Studio pack powered by BLOOM's Creative Context Engine.
 Deliverable Focus: ${deliverableType}
 Topic / Concept: ${topic}
 Primary Objective: ${objective}
 Target Platforms: ${effectivePlatforms.join(', ')}
+Concepts Requested Per Platform: ${conceptsPerPlatform}
+${preferredAspectRatio ? `Preferred Aspect Ratio Override: ${preferredAspectRatio}` : ''}
 Video Target Duration (if applicable): ${durationTarget}
 ${formatBrandContext(brand)}
-${scopeDirective}
+${scopeDirective}${analyticsBlock}${refImageBlock}
 Rules:
-- Create genuinely distinct, platform-native deliverables in platformPacks for EACH platform in [${effectivePlatforms.join(', ')}]. If in Individual Platform Mode (${effectivePlatforms.length === 1 ? effectivePlatforms[0] : 'single platform'}), focus deeply on that single platform's native formats (e.g., if YouTube: Long-Form Video + Shorts angle + Thumbnail Concept + Tags; if Instagram: Reel/Carousel/Stories; if LinkedIn: Document/Thought-Leadership; if X: Thread + Commentary) and if helpful provide 2 distinct native format variations for that same platform.
-- For each platformPack, also populate visualHeadline (max 9 punchy words for the graphic cover), visualSubtext (max 14 words supporting line), visualKicker (2-4 word label), visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), and aspectRatio ('4:5' for Instagram, '9:16' for TikTok/Shorts/Pinterest/Snapchat, '16:9' for YouTube/LinkedIn/X, '1:1' for Facebook/Threads).
-- Generate 5 scroll-stopping hook variations tailored strictly to [${effectivePlatforms.join(', ')}] with clear psychological rationale (whyItWorks) without misleading clickbait.
-- If deliverableType is 'video_storyboard' or video platforms are included, generate a detailed 5-to-7 scene storyboard with exact durations, camera angles, subject movements, on-screen text, voiceover, and transitions, plus B-roll and editing instructions. Otherwise storyboard can have 3 concise visual keyframe concepts.
-- Include social SEO strategy with primary keywords, search intent, 4 SEO-friendly titles, and an optimized description.`;
+- Generate ${conceptsPerPlatform} genuinely distinct creative concept(s) in platformPacks for EACH platform in [${effectivePlatforms.join(', ')}] (if Individual Mode on one platform and conceptsPerPlatform is 1, provide at least 2 distinct native format concepts for that platform).
+- For EVERY item in platformPacks, provide FULL Creative Context fields:
+  * creativeTitle: distinctive campaign/concept name (not generic)
+  * creativeObjective: specific conversion/awareness intent for this asset
+  * audienceInsight: why this stops the target audience's scroll
+  * hook, body, cta: ready-to-publish platform-native copy
+  * visualDirection: rich shot/art direction incorporating brand colors & product details
+  * imageGenerationPrompt: detailed, self-contained photorealistic or graphic prompt ready for an AI image generator (describing lighting, focal subject, prop details, palette, framing, negative space for text — NO text errors or buzzword fluff)
+  * compositionInstructions: exact placement of subject, headline zone, and CTA clearance
+  * colorTypographySpec: explicit brand hex codes & font hierarchy suggestions
+  * whyItFitsPlatform: platform-native rationale
+  * visualHeadline (max 9 words), visualSubtext (max 14 words), visualKicker (2-4 words), visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), aspectRatio (${preferredAspectRatio ? `'${preferredAspectRatio}'` : "'4:5' for Instagram, '9:16' for TikTok/Shorts/Pinterest/Snapchat, '16:9' for YouTube/LinkedIn/X, '1:1' for Facebook/Threads"}).
+- Generate 5 distinct scroll-stopping hookVariations with angle & whyItWorks.
+- Generate a detailed 5-to-7 scene storyboard with exact durations, cameraAngle, movement, onScreenText, voiceover, transition, plus bRollSuggestions and editingInstructions.
+- Include seoStrategy with primaryKeywords, searchIntent, 4 titles, and metaDescription.`;
 
-    const { data, meta } = await executeStructuredGeneration({
+    const { data, meta, sources, retrievedAt } = await executeStructuredGeneration({
       selection,
       prompt,
+      attachments,
+      useSearchGrounding: useWebGrounding && isGeminiProvider,
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -772,6 +906,9 @@ Rules:
               properties: {
                 platform: { type: Type.STRING },
                 format: { type: Type.STRING },
+                creativeTitle: { type: Type.STRING },
+                creativeObjective: { type: Type.STRING },
+                audienceInsight: { type: Type.STRING },
                 hook: { type: Type.STRING },
                 body: { type: Type.STRING },
                 cta: { type: Type.STRING },
@@ -781,6 +918,10 @@ Rules:
                 visualKicker: { type: Type.STRING },
                 visualStyle: { type: Type.STRING },
                 aspectRatio: { type: Type.STRING },
+                imageGenerationPrompt: { type: Type.STRING },
+                compositionInstructions: { type: Type.STRING },
+                colorTypographySpec: { type: Type.STRING },
+                whyItFitsPlatform: { type: Type.STRING },
                 seoKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
                 hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
                 postingNote: { type: Type.STRING },
@@ -788,6 +929,9 @@ Rules:
               required: [
                 'platform',
                 'format',
+                'creativeTitle',
+                'creativeObjective',
+                'audienceInsight',
                 'hook',
                 'body',
                 'cta',
@@ -797,6 +941,10 @@ Rules:
                 'visualKicker',
                 'visualStyle',
                 'aspectRatio',
+                'imageGenerationPrompt',
+                'compositionInstructions',
+                'colorTypographySpec',
+                'whyItFitsPlatform',
                 'seoKeywords',
                 'hashtags',
                 'postingNote',
@@ -858,15 +1006,62 @@ Rules:
         ],
       },
       jsonExampleShape:
-        '{"deliverableType":"multi_platform_pack","title":"","summary":"","platformPacks":[{"platform":"Instagram","format":"","hook":"","body":"","cta":"","visualDirection":"","visualHeadline":"","visualSubtext":"","visualKicker":"","visualStyle":"editorial_photo","aspectRatio":"4:5","seoKeywords":[""],"hashtags":[""],"postingNote":""}],"hookVariations":[{"hook":"","angle":"","whyItWorks":""}],"seoStrategy":{"primaryKeywords":[""],"searchIntent":"","titles":[""],"metaDescription":""},"storyboard":[{"sceneNumber":1,"duration":"3s","visualDescription":"","cameraAngle":"","movement":"","onScreenText":"","voiceover":"","transition":""}],"bRollSuggestions":[""],"editingInstructions":[""]}',
+        '{"deliverableType":"multi_platform_pack","title":"","summary":"","platformPacks":[{"platform":"Instagram","format":"Carousel","creativeTitle":"","creativeObjective":"","audienceInsight":"","hook":"","body":"","cta":"","visualDirection":"","visualHeadline":"","visualSubtext":"","visualKicker":"","visualStyle":"editorial_photo","aspectRatio":"4:5","imageGenerationPrompt":"","compositionInstructions":"","colorTypographySpec":"","whyItFitsPlatform":"","seoKeywords":[""],"hashtags":[""],"postingNote":""}],"hookVariations":[{"hook":"","angle":"","whyItWorks":""}],"seoStrategy":{"primaryKeywords":[""],"searchIntent":"","titles":[""],"metaDescription":""},"storyboard":[{"sceneNumber":1,"duration":"3s","visualDescription":"","cameraAngle":"","movement":"","onScreenText":"","voiceover":"","transition":""}],"bRollSuggestions":[""],"editingInstructions":[""]}',
       validateAndNormalize: (raw) =>
         validateStudioResult(raw, deliverableType, effectivePlatforms[0] || 'Instagram'),
     });
 
-    return res.json({ ...data, _aiMeta: meta });
+    if (sources.length > 0 && Array.isArray(data.platformPacks)) {
+      data.platformPacks = (data.platformPacks as Record<string, unknown>[]).map((pack) => ({
+        ...pack,
+        trendSources: sources,
+      }));
+    }
+
+    return res.json({
+      ...data,
+      ...(sources.length > 0 ? { sources, retrievedAt } : {}),
+      _aiMeta: meta,
+    });
   } catch (err) {
-    return sendAiJsonError(err, res, selection, false);
+    return sendAiJsonError(err, res, selection, attachments.length > 0);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 3a. Real Creative Image Generation (with honest layout-preview fallback)
+// ---------------------------------------------------------------------------
+app.post('/api/bloom/generate-image', async (req: Request, res: Response) => {
+  const selection = resolveSelection(req.body?.aiConfig);
+  const {
+    prompt = '',
+    aspectRatio = '1:1',
+    referenceImageBase64 = '',
+    referenceImageMimeType = 'image/jpeg',
+  } = (req.body || {}) as {
+    prompt?: string;
+    aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9';
+    referenceImageBase64?: string;
+    referenceImageMimeType?: string;
+  };
+
+  if (!prompt.trim()) {
+    return res.status(400).json({ error: 'Please provide an image generation prompt.' });
+  }
+
+  const safeRatio = ['1:1', '4:5', '9:16', '16:9'].includes(aspectRatio) ? aspectRatio : '1:1';
+  const result = await generateCreativeImage({
+    selection,
+    prompt: prompt.trim().slice(0, 2000),
+    aspectRatio: safeRatio,
+    referenceImageBase64: referenceImageBase64 || undefined,
+    referenceImageMimeType: referenceImageMimeType || undefined,
+  });
+
+  return res.json({
+    ...result,
+    fallbackToPreview: !result.generated,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -882,6 +1077,8 @@ app.post('/api/bloom/quick-posts', async (req: Request, res: Response) => {
       focusedPlatform = '',
       includeVisuals = true,
       brand = null,
+      analyticsContext = '',
+      recentMessages = [],
     } = req.body as {
       topic?: string;
       platforms?: string[];
@@ -889,6 +1086,8 @@ app.post('/api/bloom/quick-posts', async (req: Request, res: Response) => {
       focusedPlatform?: string;
       includeVisuals?: boolean;
       brand?: IncomingBrand | null;
+      analyticsContext?: string;
+      recentMessages?: Array<{ role?: string; content?: string }>;
     };
 
     if (!topic.trim()) {
@@ -902,12 +1101,23 @@ app.post('/api/bloom/quick-posts', async (req: Request, res: Response) => {
       focusedPlatform,
       effectivePlatforms
     );
+    const analyticsBlock =
+      typeof analyticsContext === 'string' && analyticsContext.trim()
+        ? `\nRECENT UPLOADED ANALYTICS SUMMARY:\n${analyticsContext.trim().slice(0, 2000)}\n`
+        : '';
+    const historyBlock =
+      Array.isArray(recentMessages) && recentMessages.length > 0
+        ? `\nRECENT CONVERSATION CONTEXT:\n${recentMessages
+            .slice(-4)
+            .map((m) => `${m.role === 'assistant' ? 'BLOOM' : 'User'}: ${String(m.content || '').slice(0, 350)}`)
+            .join('\n')}\n`
+        : '';
 
     const prompt = `Generate ready-to-publish, platform-adapted social media posts for this topic: "${topic}".
 Target Platforms: ${effectivePlatforms.join(', ')}
 Include Visual Post Graphics: ${includeVisuals ? 'Yes — design a tailored visual graphic spec for each post' : 'Only if the format needs a visual'}
 ${formatBrandContext(brand)}
-${scopeDirective}
+${scopeDirective}${analyticsBlock}${historyBlock}
 Rules:
 - Adapt tone, hook, structure, caption/script length, CTA, and hashtags uniquely for [${effectivePlatforms.join(', ')}]. If locked to a single platform in Individual Mode (${effectivePlatforms.length === 1 ? effectivePlatforms[0] : ''}), create 2 distinct native format executions for that single platform (e.g., Reel + Carousel on Instagram, Long-Form + Shorts on YouTube, Thread + Single Post on X).
 - Provide a short summary overview in overviewMarkdown (2-3 crisp bullets).
@@ -916,6 +1126,7 @@ Rules:
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1027,6 +1238,7 @@ Rules:
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1099,6 +1311,7 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
       focusedPlatform = '',
       selectedPlatforms = [],
       datasetToPlatformMapping = null,
+      dataQuality = null,
       brand = null,
     } = req.body as {
       summary: Record<string, unknown>;
@@ -1110,6 +1323,7 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
       focusedPlatform?: string;
       selectedPlatforms?: string[];
       datasetToPlatformMapping?: Record<string, string> | null;
+      dataQuality?: Record<string, unknown> | null;
       brand?: IncomingBrand | null;
     };
 
@@ -1133,6 +1347,7 @@ app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
 Goal: ${goal}
 ${analysisMode === 'individual' && focusedPlatform ? `ISOLATED PLATFORM FOCUS: ${focusedPlatform} ONLY.` : `CROSS-PLATFORM DATASET COMPARISON (${activePlatList.join(' vs ') || 'All Uploaded Platforms'})`}
 ${datasetToPlatformMapping ? `DATASET TO PLATFORM MAPPING:\n${JSON.stringify(datasetToPlatformMapping, null, 2)}` : ''}
+${dataQuality ? `DATA HYGIENE & QUALITY AUDIT (missing values, duplicates removed, messy/skipped rows):\n${JSON.stringify(dataQuality, null, 2)}` : ''}
 ${formatBrandContext(brand)}
 ${scopeDirective}
 VERIFIED DATASET SUMMARY:
@@ -1149,6 +1364,7 @@ ${JSON.stringify(sampleRows.slice(0, 25), null, 2)}
 
 Instructions:
 - Never fabricate metrics not present in the JSON above. If platform-specific metrics like watch time, CTR, saves, follower growth, impressions, or posting hour are absent, state that clearly rather than inventing numbers.
+- Analyze DATA HYGIENE explicitly: if dataQuality shows duplicates removed, skipped summary/header/blank rows, invalid dates, malformed numeric cells, or missing values by field, mention the exact verified counts in verifiedFindings and note any data cleanup steps in nextActions.
 - Respect metric compatibility: do not equate Instagram/Facebook Reach, YouTube Views, and LinkedIn Impressions as identical metrics — call out each platform's own exposure metric definition explicitly.
 - Clearly separate verified statistical findings (verifiedFindings) from AI-generated estimates/hypotheses (aiEstimates).
 - Provide a 4-phase Goal-Based Strategy Roadmap (Phase 1 – Research & Foundation, Phase 2 – Content Development, Phase 3 – Growth & Distribution, Phase 4 – Performance Optimization) grounded in these actual numbers${analysisMode === 'individual' && focusedPlatform ? ` and tailored strictly to ${focusedPlatform}` : activePlatList.length >= 2 ? ` comparing ${activePlatList.join(', ')}` : ''}.`;
@@ -1156,6 +1372,7 @@ Instructions:
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1283,6 +1500,7 @@ CRITICAL ACCURACY RULES:
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
+      refererUrl: getRequestReferer(req),
       attachments,
       geminiSchema: {
         type: Type.OBJECT,
@@ -1345,21 +1563,40 @@ CRITICAL ACCURACY RULES:
 });
 
 // ---------------------------------------------------------------------------
-// 7. Platform-Specific Competitor Intelligence (Isolated per Platform)
+// 7. Platform-Specific Competitor Intelligence & Live Web Grounding
 // ---------------------------------------------------------------------------
+function sanitizeHttpUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString().slice(0, 300);
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 app.post('/api/bloom/competitor-analysis', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
   const {
     platform = 'Instagram',
     competitorName = '',
+    websiteUrl = '',
+    socialProfileUrl = '',
     notes = '',
     goal = 'Content differentiation & organic growth',
+    useWebGrounding = true,
     brand = null,
   } = req.body as {
     platform?: string;
     competitorName?: string;
+    websiteUrl?: string;
+    socialProfileUrl?: string;
     notes?: string;
     goal?: string;
+    useWebGrounding?: boolean;
     brand?: IncomingBrand | null;
   };
 
@@ -1367,10 +1604,23 @@ app.post('/api/bloom/competitor-analysis', async (req: Request, res: Response) =
     return res.status(400).json({ error: 'Please enter a competitor name or channel handle.' });
   }
 
+  const safeWebsiteUrl = sanitizeHttpUrl(websiteUrl);
+  const safeSocialUrl = sanitizeHttpUrl(socialProfileUrl);
+
   try {
+    const customCfg = isCustomProviderId(selection.providerId)
+      ? getCustomProvider(selection.providerId)
+      : null;
+    const isGeminiProvider =
+      selection.providerId === 'gemini_default' ||
+      selection.providerId === 'gemini_custom' ||
+      customCfg?.apiFormat === 'gemini';
+
     const scopeDirective = formatAnalysisScopeDirective('individual', platform, [platform]);
     const prompt = `Conduct a PLATFORM-SPECIFIC COMPETITOR INTELLIGENCE audit strictly for ${platform}.
 Competitor / Handle / Channel: ${competitorName.trim().slice(0, 140)}
+${safeWebsiteUrl ? `Competitor Website URL: ${safeWebsiteUrl}` : ''}
+${safeSocialUrl ? `Competitor ${platform} Profile URL: ${safeSocialUrl}` : ''}
 Primary Brand Goal: ${goal.slice(0, 300)}
 ${notes.trim() ? `Observed User Notes on ${platform}:\n${notes.trim().slice(0, 3000)}` : `No raw ${platform} metrics table was uploaded for this competitor.`}
 ${formatBrandContext(brand)}
@@ -1378,12 +1628,15 @@ ${scopeDirective}
 
 Instructions:
 - Keep EVERY section strictly specific to how this competitor operates on ${platform} (never copy generic cross-platform points or mix Instagram assumptions into YouTube/LinkedIn/X).
-- In observedVsEstimatedNote, explicitly distinguish what came from the user's supplied notes/brand brief versus AI strategic pattern assessment, and state clearly that private competitor analytics (e.g., exact reach, conversion revenue, backend watch time) are unavailable.
-- Detail the ${platform}-native formats used, posting cadence hypothesis, recurring themes, engagement patterns, top-performing angles, gaps/opportunities, and a concrete differentiation playbook for ${brand?.name || 'the brand'} on ${platform}.`;
+- NEVER invent or guess private analytics such as competitor follower counts, exact engagement rates, impressions, or backend revenue unless directly verified from uploaded notes/public search snippets.
+- In observedVsEstimatedNote, explicitly distinguish what came from live public web search / supplied notes versus AI creative assessment, and state clearly what private analytics are unavailable.
+- Detail the ${platform}-native formats used, posting cadence observations, recurring themes, engagement patterns, top-performing angles, gaps/opportunities, and a concrete differentiation playbook for ${brand?.name || 'the brand'} on ${platform}.`;
 
-    const { data, meta } = await executeStructuredGeneration({
+    const { data, meta, sources, retrievedAt } = await executeStructuredGeneration({
       selection,
       prompt,
+      useSearchGrounding: Boolean(useWebGrounding && isGeminiProvider),
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1429,7 +1682,125 @@ Instructions:
         validateCompetitorIntelResult(raw, platform, competitorName.trim()),
     });
 
-    return res.json({ ...data, _aiMeta: meta });
+    return res.json({
+      ...data,
+      ...(safeWebsiteUrl ? { websiteUrl: safeWebsiteUrl } : {}),
+      ...(safeSocialUrl ? { socialProfileUrl: safeSocialUrl } : {}),
+      retrievedAt,
+      ...(sources.length > 0 ? { sources } : {}),
+      _aiMeta: meta,
+    });
+  } catch (err) {
+    return sendAiJsonError(err, res, selection, false);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7b. Platform Strategy & Playbook Generator (with Live Web Grounding)
+// ---------------------------------------------------------------------------
+app.post('/api/bloom/platform-playbook', async (req: Request, res: Response) => {
+  const selection = resolveSelection(req.body?.aiConfig);
+  const {
+    platform = 'Instagram',
+    goal = 'Organic Growth, Saves & Conversions',
+    useWebGrounding = true,
+    brand = null,
+  } = (req.body || {}) as {
+    platform?: string;
+    goal?: string;
+    useWebGrounding?: boolean;
+    brand?: IncomingBrand | null;
+  };
+
+  try {
+    const customCfg = isCustomProviderId(selection.providerId)
+      ? getCustomProvider(selection.providerId)
+      : null;
+    const isGeminiProvider =
+      selection.providerId === 'gemini_default' ||
+      selection.providerId === 'gemini_custom' ||
+      customCfg?.apiFormat === 'gemini';
+
+    const scopeDirective = formatAnalysisScopeDirective('individual', platform, [platform]);
+    const prompt = `Build an authoritative, up-to-date ${platform.toUpperCase()} STRATEGY & PLAYBOOK.
+Primary Objective: ${goal.slice(0, 300)}
+${formatBrandContext(brand)}
+${scopeDirective}
+
+Instructions:
+- Focus 100% natively on ${platform} (formats, algorithm mechanics, audience behavior, hook style, KPIs).
+- Cover:
+  1. summary: cohesive platform strategy tailored to the brand & objective
+  2. nativeFormats: 3–4 top formats on ${platform} with bestFor & idealLength
+  3. hookPatterns: 4–5 proven ${platform}-native opening hooks
+  4. postingCadence: sustainable weekly cadence + test rhythm
+  5. primaryKpis: 3–4 platform-specific metrics to track and why each matters (never invent generic targets)
+  6. audienceBehaviours: how users actually discover and interact on ${platform}
+  7. commonMistakes: 4 critical mistakes to avoid on ${platform}
+  8. currentTrendsNote: timely ${platform} trend & distribution shift summary`;
+
+    const { data, meta, sources, retrievedAt } = await executeStructuredGeneration({
+      selection,
+      prompt,
+      useSearchGrounding: Boolean(useWebGrounding && isGeminiProvider),
+      refererUrl: getRequestReferer(req),
+      geminiSchema: {
+        type: Type.OBJECT,
+        properties: {
+          platform: { type: Type.STRING },
+          summary: { type: Type.STRING },
+          nativeFormats: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                format: { type: Type.STRING },
+                bestFor: { type: Type.STRING },
+                idealLength: { type: Type.STRING },
+              },
+              required: ['format', 'bestFor', 'idealLength'],
+            },
+          },
+          hookPatterns: { type: Type.ARRAY, items: { type: Type.STRING } },
+          postingCadence: { type: Type.STRING },
+          primaryKpis: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                kpi: { type: Type.STRING },
+                whyItMatters: { type: Type.STRING },
+              },
+              required: ['kpi', 'whyItMatters'],
+            },
+          },
+          audienceBehaviours: { type: Type.ARRAY, items: { type: Type.STRING } },
+          commonMistakes: { type: Type.ARRAY, items: { type: Type.STRING } },
+          currentTrendsNote: { type: Type.STRING },
+        },
+        required: [
+          'platform',
+          'summary',
+          'nativeFormats',
+          'hookPatterns',
+          'postingCadence',
+          'primaryKpis',
+          'audienceBehaviours',
+          'commonMistakes',
+          'currentTrendsNote',
+        ],
+      },
+      jsonExampleShape:
+        '{"platform":"Instagram","summary":"","nativeFormats":[{"format":"","bestFor":"","idealLength":""}],"hookPatterns":[""],"postingCadence":"","primaryKpis":[{"kpi":"","whyItMatters":""}],"audienceBehaviours":[""],"commonMistakes":[""],"currentTrendsNote":""}',
+      validateAndNormalize: (raw) => validatePlatformPlaybookResult(raw, platform),
+    });
+
+    return res.json({
+      ...data,
+      retrievedAt,
+      ...(sources.length > 0 ? { sources } : {}),
+      _aiMeta: meta,
+    });
   } catch (err) {
     return sendAiJsonError(err, res, selection, false);
   }
@@ -1509,7 +1880,7 @@ ${compactCsvJson}
 INSTRUCTIONS & VISUAL OUTPUT RULES:
 1. Ground EVERY cited number, post title, platform, format, and date strictly in the uploaded CSV JSON above. NEVER fabricate numbers, missing columns, or fake timestamps.
 2. PLATFORM ISOLATION & UNSELECTED PLATFORM RULE: Answer strictly using ONLY the selected platform(s) [${selectedPlatsSummary}] and their mapped datasets. If the user asks about a social media platform (for example Instagram, YouTube, YouTube Shorts, TikTok, LinkedIn, Facebook, X, Pinterest, Threads, or Snapchat) that is NOT in [${selectedPlatsSummary}], do NOT answer with unrelated data or invent metrics — clearly state that that platform is not currently selected in Analytics Lab and ask the user whether they would like to include it in their selection (mentioning if it exists in extraContext.uploadedButUnselectedPlatforms).
-3. METRIC COMPATIBILITY RULE: Do not equate different network exposure units directly (e.g., Instagram Reach vs YouTube Views vs LinkedIn Impressions). Label each platform's own metric accurately. If a metric is listed in missingOptionalColumns or absent from a platform's dataset, state explicitly in verifiedDataNote & answerMarkdown that it is unavailable. Clearly label any forecast or projection as an estimate (status: "estimate", isEstimate: true).
+3. METRIC COMPATIBILITY & DATA QUALITY RULE: Do not equate different network exposure units directly (e.g., Instagram Reach vs YouTube Views vs LinkedIn Impressions). Label each platform's own metric accurately. If a metric is listed in missingOptionalColumns or absent from a platform's dataset, state explicitly in verifiedDataNote & answerMarkdown that it is unavailable. Also inspect dataQuality (duplicatesRemoved, rowsWithMissingValues, missingByField, repeatedHeadersRemoved, summaryRowsRemoved, blankRowsRemoved, invalidDateRowsCount, malformedRowsCount, issues): whenever missing values, duplicates, or messy rows exist (or if the user asks about data cleanliness), summarize those exact verified counts in verifiedDataNote and your analysis. Clearly label any forecast or projection as an estimate (status: "estimate", isEstimate: true).
 4. Produce visual outputs whenever helpful for the user's question:
    - metrics: up to 6 key metric cards (status: "verified" for exact CSV numbers, "estimate" for projected KPIs).
    - charts: 1 to 3 interactive visual charts (type: "bar" for rankings/breakdowns, "line" for trends over time/forecasts, "comparison" for head-to-head metrics using value + secondaryValue). Populate numeric values strictly from the CSV (unless isEstimate: true for an explicitly labeled forecast).
@@ -1518,7 +1889,16 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
    - recommendations: 2 to 6 concrete, brand-aligned next steps tailored strictly to [${selectedPlatsSummary}].`;
 
   let clientClosed = false;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  const stopHeartbeat = () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
   res.on('close', () => {
+    stopHeartbeat();
     if (!res.writableEnded) {
       clientClosed = true;
     }
@@ -1529,6 +1909,12 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+
+  heartbeatTimer = setInterval(() => {
+    if (!res.writableEnded && !clientClosed) {
+      res.write(': keepalive\n\n');
+    }
+  }, 15000);
 
   const writeEvent = (payload: Record<string, unknown>) => {
     if (!res.writableEnded && !clientClosed) {
@@ -1547,6 +1933,7 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt: promptText,
+      refererUrl: getRequestReferer(req),
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1664,7 +2051,7 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
     const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
     const fallbackCandidates =
       selection.fallbackMode !== 'off'
-        ? getFreeFallbackCandidates(selection.providerId, false)
+        ? getFreeFallbackCandidates(selection.providerId, false, false, selection.modelId)
         : [];
 
     writeEvent({
@@ -1675,6 +2062,8 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
       fallbackCandidates,
     });
     res.end();
+  } finally {
+    stopHeartbeat();
   }
 });
 
@@ -1702,9 +2091,23 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    app.use(express.static(distPath, { maxAge: '1d' }));
+    app.get('*', (req, res) => {
+      // Never serve index.html for missing JS/CSS/media/asset files (prevents MIME type module errors)
+      if (
+        req.path.startsWith('/assets/') ||
+        req.path.startsWith('/src/') ||
+        (/\.[a-z0-9]{1,8}$/i.test(req.path) && req.path !== '/index.html')
+      ) {
+        return res.status(404).end();
+      }
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res
+          .status(503)
+          .send('Application production bundle not found. Run npm run build before starting in production mode.');
+      }
+      return res.sendFile(indexHtmlPath);
     });
   }
 

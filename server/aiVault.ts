@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import path from 'path';
 
 export type ManagedKeyProviderId = 'gemini_custom' | 'openrouter' | 'groq' | 'cerebras';
@@ -41,17 +42,52 @@ interface VaultDiskData {
   customProviders: Record<string, CustomProviderRecord>;
 }
 
-const VAULT_DIR = path.resolve(process.cwd(), '.bloom-vault');
-const VAULT_FILE = path.join(VAULT_DIR, 'keys.enc.json');
-const VAULT_KEY_FILE = path.join(VAULT_DIR, '.vault.key');
+const PRIMARY_VAULT_DIR = path.resolve(process.cwd(), '.bloom-vault');
+const FALLBACK_VAULT_DIR = path.join(os.tmpdir(), 'bloom-vault');
 
+let resolvedVaultDir: string | null = null;
+let diskPersistenceAvailable = true;
 let cachedMasterKey: Buffer | null = null;
 let memoryVault: VaultDiskData | null = null;
 
-function ensureVaultDir(): void {
-  if (!fs.existsSync(VAULT_DIR)) {
-    fs.mkdirSync(VAULT_DIR, { recursive: true, mode: 0o700 });
+export function getServerGeminiKey(): string {
+  return (
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.API_KEY?.trim() ||
+    process.env.GOOGLE_API_KEY?.trim() ||
+    ''
+  );
+}
+
+function getVaultPaths(): { dir: string; file: string; keyFile: string } | null {
+  if (!diskPersistenceAvailable) return null;
+  if (resolvedVaultDir) {
+    return {
+      dir: resolvedVaultDir,
+      file: path.join(resolvedVaultDir, 'keys.enc.json'),
+      keyFile: path.join(resolvedVaultDir, '.vault.key'),
+    };
   }
+
+  for (const candidate of [PRIMARY_VAULT_DIR, FALLBACK_VAULT_DIR]) {
+    try {
+      if (!fs.existsSync(candidate)) {
+        fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+      }
+      fs.accessSync(candidate, fs.constants.R_OK | fs.constants.W_OK);
+      resolvedVaultDir = candidate;
+      return {
+        dir: candidate,
+        file: path.join(candidate, 'keys.enc.json'),
+        keyFile: path.join(candidate, '.vault.key'),
+      };
+    } catch {
+      // Try next writable directory
+    }
+  }
+
+  diskPersistenceAvailable = false;
+  return null;
 }
 
 function getMasterKey(): Buffer {
@@ -63,18 +99,26 @@ function getMasterKey(): Buffer {
     return cachedMasterKey;
   }
 
-  ensureVaultDir();
-  if (fs.existsSync(VAULT_KEY_FILE)) {
-    const rawHex = fs.readFileSync(VAULT_KEY_FILE, 'utf8').trim();
-    if (/^[0-9a-f]{64}$/i.test(rawHex)) {
-      cachedMasterKey = Buffer.from(rawHex, 'hex');
+  const paths = getVaultPaths();
+  if (paths) {
+    try {
+      if (fs.existsSync(paths.keyFile)) {
+        const rawHex = fs.readFileSync(paths.keyFile, 'utf8').trim();
+        if (/^[0-9a-f]{64}$/i.test(rawHex)) {
+          cachedMasterKey = Buffer.from(rawHex, 'hex');
+          return cachedMasterKey;
+        }
+      }
+      const fresh = crypto.randomBytes(32);
+      fs.writeFileSync(paths.keyFile, fresh.toString('hex'), { mode: 0o600 });
+      cachedMasterKey = fresh;
       return cachedMasterKey;
+    } catch {
+      // Fall back to in-memory ephemeral key if filesystem write fails
     }
   }
 
-  const fresh = crypto.randomBytes(32);
-  fs.writeFileSync(VAULT_KEY_FILE, fresh.toString('hex'), { mode: 0o600 });
-  cachedMasterKey = fresh;
+  cachedMasterKey = crypto.randomBytes(32);
   return cachedMasterKey;
 }
 
@@ -106,11 +150,12 @@ function isValidCustomProviderRecord(rec: unknown): rec is CustomProviderRecord 
 function readVault(): VaultDiskData {
   if (memoryVault) return memoryVault;
   try {
-    if (!fs.existsSync(VAULT_FILE)) {
+    const paths = getVaultPaths();
+    if (!paths || !fs.existsSync(paths.file)) {
       memoryVault = { keys: {}, customProviders: {} };
       return memoryVault;
     }
-    const raw = fs.readFileSync(VAULT_FILE, 'utf8');
+    const raw = fs.readFileSync(paths.file, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     const cleanKeys: Partial<Record<ManagedKeyProviderId, StoredKeyRecord>> = {};
     const cleanCustom: Record<string, CustomProviderRecord> = {};
@@ -147,10 +192,18 @@ function readVault(): VaultDiskData {
 
 function writeVault(data: VaultDiskData): void {
   memoryVault = data;
-  ensureVaultDir();
-  const tmpFile = `${VAULT_FILE}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tmpFile, VAULT_FILE);
+  const paths = getVaultPaths();
+  if (!paths) return;
+  try {
+    const tmpFile = `${paths.file}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpFile, paths.file);
+  } catch (err) {
+    console.warn(
+      'BLOOM vault disk persistence unavailable, keeping encrypted keys in server memory:',
+      err instanceof Error ? err.message : 'write failed'
+    );
+  }
 }
 
 export function maskApiKey(rawKey: string): string {
@@ -543,8 +596,10 @@ export function redactSecrets(input: string, extraKeys: string[] = []): string {
   let out = String(input || '');
   const secretsToRedact = new Set<string>(extraKeys.filter((k) => k && k.length >= 4));
 
-  if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.length >= 4) {
-    secretsToRedact.add(process.env.GEMINI_API_KEY);
+  for (const envKey of [process.env.GEMINI_API_KEY, process.env.API_KEY, process.env.GOOGLE_API_KEY]) {
+    if (envKey && envKey.trim().length >= 4) {
+      secretsToRedact.add(envKey.trim());
+    }
   }
 
   const vault = readVault();

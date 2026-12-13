@@ -5,12 +5,14 @@ import {
   AnalyticsDatasetFile,
   AnalyticsLabWorkspaceState,
   AnalyticsReport,
+  DatasetQualityReport,
   BrandProfile,
   CalendarItemStatus,
   CalendarPlan,
   ChatMessage,
   ChatSession,
   DatasetPlatformConfidence,
+  GroundingSource,
   PlatformCompetitorRecord,
   PlatformCompetitorResult,
   PostDeepDiveRecord,
@@ -18,6 +20,8 @@ import {
   SocialPlatform,
   StudioDeliverable,
   StudioDraftRecord,
+  VisualAuditRecord,
+  VisualAuditResult,
 } from '../types/bloom';
 
 export const BRANDLESS_SCOPE_ID = '__unassigned__';
@@ -32,6 +36,7 @@ const KEYS = {
   ANALYTICS: 'bloom_analytics_v1',
   ANALYTICS_LAB_PREFS: 'bloom_analytics_lab_prefs_v1',
   STUDIO_DRAFTS: 'bloom_studio_drafts_v1',
+  VISUAL_AUDITS: 'bloom_visual_audits_v1',
   THEME: 'bloom_theme_v1',
   AI_CONFIG: 'bloom_ai_selection_v1',
   ANALYSIS_SCOPE: 'bloom_analysis_scope_v1',
@@ -380,7 +385,29 @@ export function saveSessions(sessions: ChatSession[]): SaveResult {
         : undefined,
     })),
   }));
-  return safeWrite(KEYS.SESSIONS, compact);
+  const firstAttempt = safeWrite(KEYS.SESSIONS, compact);
+  if (firstAttempt.ok) return firstAttempt;
+
+  // Retry with tighter compaction if browser storage quota is near full
+  const emergencyCompact = sessions.slice(0, 15).map((s, sIdx) => ({
+    ...s,
+    messages: (Array.isArray(s.messages) ? s.messages : []).slice(-20).map((m) => ({
+      ...m,
+      content:
+        typeof m.content === 'string' && m.content.length > 10000
+          ? `${m.content.slice(0, 10000)}\n...[trimmed for browser storage]`
+          : m.content,
+      postCards: sIdx < 3 ? m.postCards : undefined,
+      attachments: Array.isArray(m.attachments)
+        ? m.attachments.map((a) => ({
+            name: a.name,
+            kind: a.kind,
+            mimeType: a.mimeType,
+          }))
+        : undefined,
+    })),
+  }));
+  return safeWrite(KEYS.SESSIONS, emergencyCompact);
 }
 
 export function loadActiveSessionId(sessions: ChatSession[]): string {
@@ -452,6 +479,35 @@ export function saveCalendars(calendars: CalendarPlan[]): SaveResult {
   return safeWrite(KEYS.CALENDARS, calendars.slice(0, 24));
 }
 
+function normalizeDataQuality(raw: unknown): DatasetQualityReport | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const missingByField: Record<string, number> = {};
+  if (isPlainObject(raw.missingByField)) {
+    for (const [k, v] of Object.entries(raw.missingByField)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        missingByField[k] = v;
+      }
+    }
+  }
+  return {
+    rawRowCount: asNumber(raw.rawRowCount, 0),
+    cleanRowCount: asNumber(raw.cleanRowCount, 0),
+    duplicatesRemoved: asNumber(raw.duplicatesRemoved, 0),
+    repeatedHeadersRemoved: asNumber(raw.repeatedHeadersRemoved, 0),
+    summaryRowsRemoved: asNumber(raw.summaryRowsRemoved, 0),
+    blankRowsRemoved: asNumber(raw.blankRowsRemoved, 0),
+    skippedPreambleRows: asNumber(raw.skippedPreambleRows, 0),
+    malformedRowsCount: asNumber(raw.malformedRowsCount, 0),
+    rowsWithMissingValues: asNumber(raw.rowsWithMissingValues, 0),
+    totalMissingCells: asNumber(raw.totalMissingCells, 0),
+    invalidDateRowsCount: asNumber(raw.invalidDateRowsCount, 0),
+    anomalousMetricRowsCount: asNumber(raw.anomalousMetricRowsCount, 0),
+    missingByField,
+    qualityScore: asNumber(raw.qualityScore, 100),
+    issues: asStringArray(raw.issues),
+  };
+}
+
 function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
   if (!isPlainObject(raw)) return null;
   const dw = isPlainObject(raw.dateWindow)
@@ -472,6 +528,7 @@ function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
     rawConf === 'unidentified'
       ? rawConf
       : undefined;
+  const dataQuality = normalizeDataQuality(raw.dataQuality);
 
   return {
     id: asString(raw.id, `file-${Math.random().toString(36).slice(2, 7)}`),
@@ -495,6 +552,7 @@ function normalizeDatasetFile(raw: unknown): AnalyticsDatasetFile | null {
       ? (raw.presentMetrics as Record<string, boolean>)
       : {},
     warnings: asStringArray(raw.warnings),
+    ...(dataQuality ? { dataQuality } : {}),
   };
 }
 
@@ -515,6 +573,7 @@ export function loadAnalyticsReports(fallbackBrandId = BRANDLESS_SCOPE_ID): Anal
         ? r.files.map(normalizeDatasetFile).filter((f): f is AnalyticsDatasetFile => f !== null)
         : undefined;
 
+      const dataQuality = normalizeDataQuality(r.dataQuality);
       return {
         id: asString(r.id),
         brandId: asString(r.brandId) || fallbackBrandId,
@@ -527,6 +586,7 @@ export function loadAnalyticsReports(fallbackBrandId = BRANDLESS_SCOPE_ID): Anal
           ? (r.presentMetrics as Record<string, boolean>)
           : undefined,
         warnings: Array.isArray(r.warnings) ? asStringArray(r.warnings) : undefined,
+        ...(dataQuality ? { dataQuality } : {}),
         summary: {
           totalPosts: asNumber(rawSummary.totalPosts, 0),
           totalViews: asNumber(rawSummary.totalViews, 0),
@@ -560,7 +620,37 @@ export function loadAnalyticsReports(fallbackBrandId = BRANDLESS_SCOPE_ID): Anal
 }
 
 export function saveAnalyticsReports(reports: AnalyticsReport[]): SaveResult {
-  return safeWrite(KEYS.ANALYTICS, reports.slice(0, 20));
+  const sliced = reports.slice(0, 20);
+  const firstAttempt = safeWrite(KEYS.ANALYTICS, sliced);
+  if (firstAttempt.ok) return firstAttempt;
+
+  // Trim older reports / oversized row lists cleanly on storage pressure
+  const compactReports = reports.slice(0, 8).map((r, idx) => ({
+    ...r,
+    rows: idx === 0 ? r.rows.slice(0, 1500) : r.rows.slice(0, 400),
+  }));
+  const secondAttempt = safeWrite(KEYS.ANALYTICS, compactReports);
+  if (secondAttempt.ok) return secondAttempt;
+
+  return safeWrite(KEYS.ANALYTICS, reports.slice(0, 3));
+}
+
+function normalizeGroundingSourcesList(raw: unknown): GroundingSource[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list = raw
+    .filter(isPlainObject)
+    .map((s) => ({
+      title: asString(s.title, asString(s.uri, 'Source')),
+      uri: asString(s.uri),
+      ...(typeof s.domain === 'string' && s.domain ? { domain: s.domain } : {}),
+      ...(typeof s.publishedDate === 'string' && s.publishedDate
+        ? { publishedDate: s.publishedDate }
+        : {}),
+      ...(typeof s.retrievedAt === 'string' && s.retrievedAt ? { retrievedAt: s.retrievedAt } : {}),
+      ...(typeof s.snippet === 'string' && s.snippet ? { snippet: s.snippet } : {}),
+    }))
+    .filter((s) => Boolean(s.uri));
+  return list.length > 0 ? list : undefined;
 }
 
 export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDraftRecord[] {
@@ -584,6 +674,13 @@ export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDr
           ? del.platformPacks.filter(isPlainObject).map((p) => ({
               platform: asString(p.platform, 'Instagram') as SocialPlatform,
               format: asString(p.format, 'Post'),
+              ...(typeof p.creativeTitle === 'string' ? { creativeTitle: p.creativeTitle } : {}),
+              ...(typeof p.creativeObjective === 'string'
+                ? { creativeObjective: p.creativeObjective }
+                : {}),
+              ...(typeof p.audienceInsight === 'string'
+                ? { audienceInsight: p.audienceInsight }
+                : {}),
               hook: asString(p.hook),
               body: asString(p.body),
               cta: asString(p.cta),
@@ -593,6 +690,35 @@ export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDr
               visualKicker: typeof p.visualKicker === 'string' ? p.visualKicker : undefined,
               visualStyle: p.visualStyle as StudioDeliverable['platformPacks'][0]['visualStyle'],
               aspectRatio: p.aspectRatio as StudioDeliverable['platformPacks'][0]['aspectRatio'],
+              ...(typeof p.imageGenerationPrompt === 'string'
+                ? { imageGenerationPrompt: p.imageGenerationPrompt }
+                : {}),
+              ...(typeof p.compositionInstructions === 'string'
+                ? { compositionInstructions: p.compositionInstructions }
+                : {}),
+              ...(typeof p.colorTypographySpec === 'string'
+                ? { colorTypographySpec: p.colorTypographySpec }
+                : {}),
+              ...(typeof p.whyItFitsPlatform === 'string'
+                ? { whyItFitsPlatform: p.whyItFitsPlatform }
+                : {}),
+              ...(normalizeGroundingSourcesList(p.trendSources)
+                ? { trendSources: normalizeGroundingSourcesList(p.trendSources) }
+                : {}),
+              ...(typeof p.generatedImageUrl === 'string'
+                ? { generatedImageUrl: p.generatedImageUrl }
+                : {}),
+              ...(typeof p.generatedImageModel === 'string'
+                ? { generatedImageModel: p.generatedImageModel }
+                : {}),
+              ...(p.imageGenerationStatus === 'generated' ||
+              p.imageGenerationStatus === 'preview_only' ||
+              p.imageGenerationStatus === 'unavailable'
+                ? { imageGenerationStatus: p.imageGenerationStatus }
+                : {}),
+              ...(typeof p.imageUnavailableReason === 'string'
+                ? { imageUnavailableReason: p.imageUnavailableReason }
+                : {}),
               seoKeywords: asStringArray(p.seoKeywords),
               hashtags: asStringArray(p.hashtags),
               postingNote: asString(p.postingNote),
@@ -633,7 +759,135 @@ export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDr
 }
 
 export function saveStudioDrafts(drafts: StudioDraftRecord[]): SaveResult {
-  return safeWrite(KEYS.STUDIO_DRAFTS, drafts.slice(0, 40));
+  const first = safeWrite(KEYS.STUDIO_DRAFTS, drafts.slice(0, 40));
+  if (first.ok) return first;
+  const compacted = drafts.slice(0, 20).map((d, idx) => ({
+    ...d,
+    deliverable: {
+      ...d.deliverable,
+      platformPacks: d.deliverable.platformPacks.map((p) =>
+        idx > 2 && p.generatedImageUrl
+          ? {
+              ...p,
+              generatedImageUrl: undefined,
+              imageGenerationStatus: 'preview_only' as const,
+            }
+          : p
+      ),
+    },
+  }));
+  return safeWrite(KEYS.STUDIO_DRAFTS, compacted);
+}
+
+function normalizePillarScore(raw: unknown): { score: number; explanation: string } {
+  if (!isPlainObject(raw)) return { score: 0, explanation: '' };
+  const rawScore = Number(raw.score);
+  const clamped = Number.isFinite(rawScore)
+    ? Math.max(1, Math.min(10, Math.round(rawScore * 10) / 10))
+    : 0;
+  return {
+    score: clamped,
+    explanation: asString(raw.explanation),
+  };
+}
+
+export function normalizeVisualAuditResult(raw: unknown): VisualAuditResult {
+  const r = isPlainObject(raw) ? raw : {};
+  const comp = isPlainObject(r.composition) ? r.composition : {};
+  const design = isPlainObject(r.design) ? r.design : {};
+  const mkt = isPlainObject(r.marketingEffectiveness) ? r.marketingEffectiveness : {};
+  const redesign = isPlainObject(r.redesignedDirection) ? r.redesignedDirection : {};
+  const pillarsRaw = isPlainObject(r.pillarScores) ? r.pillarScores : null;
+
+  return {
+    creativeType: asString(r.creativeType, 'Social Creative'),
+    overallEvaluation: asString(r.overallEvaluation),
+    ...(typeof r.subjectiveScoringDisclaimer === 'string' && r.subjectiveScoringDisclaimer
+      ? { subjectiveScoringDisclaimer: r.subjectiveScoringDisclaimer }
+      : {}),
+    ...(pillarsRaw
+      ? {
+          pillarScores: {
+            thumbstop: normalizePillarScore(pillarsRaw.thumbstop),
+            compositionHierarchy: normalizePillarScore(pillarsRaw.compositionHierarchy),
+            colorTypography: normalizePillarScore(pillarsRaw.colorTypography),
+            brandFit: normalizePillarScore(pillarsRaw.brandFit),
+          },
+        }
+      : {}),
+    composition: {
+      subjectPlacement: asString(comp.subjectPlacement),
+      framing: asString(comp.framing),
+      visualHierarchy: asString(comp.visualHierarchy),
+      background: asString(comp.background),
+      lightingContrast: asString(comp.lightingContrast),
+      balanceNegativeSpace: asString(comp.balanceNegativeSpace),
+    },
+    design: {
+      colorPalette: asString(design.colorPalette),
+      typographyReadability: asString(design.typographyReadability),
+      brandingConsistency: asString(design.brandingConsistency),
+      layout: asString(design.layout),
+    },
+    marketingEffectiveness: {
+      firstImpression: asString(mkt.firstImpression),
+      attentionPotential: asString(mkt.attentionPotential),
+      messageClarity: asString(mkt.messageClarity),
+      audienceRelevance: asString(mkt.audienceRelevance),
+      visualStorytelling: asString(mkt.visualStorytelling),
+      ctaVisibility: asString(mkt.ctaVisibility),
+    },
+    strengths: asStringArray(r.strengths),
+    weaknesses: asStringArray(r.weaknesses),
+    platformImprovements: asStringArray(r.platformImprovements),
+    improvementOpportunities: asStringArray(r.improvementOpportunities),
+    recommendedChanges: asStringArray(r.recommendedChanges),
+    ...(typeof r.imageGenerationPrompt === 'string' && r.imageGenerationPrompt
+      ? { imageGenerationPrompt: r.imageGenerationPrompt }
+      : {}),
+    redesignedDirection: {
+      conceptTitle: asString(redesign.conceptTitle, 'Redesigned Concept'),
+      creativeDirection: asString(redesign.creativeDirection),
+      compositionLayout: asString(redesign.compositionLayout),
+      colorPalette: asString(redesign.colorPalette),
+      typography: asString(redesign.typography),
+      textOverlay: asString(redesign.textOverlay),
+      visualStorytelling: asString(redesign.visualStorytelling),
+      editingNotes: asString(redesign.editingNotes),
+    },
+  };
+}
+
+export function loadVisualAudits(fallbackBrandId = BRANDLESS_SCOPE_ID): VisualAuditRecord[] {
+  const list = safeReadArray<unknown>(KEYS.VISUAL_AUDITS);
+  return list
+    .filter(
+      (a): a is Record<string, unknown> =>
+        isPlainObject(a) && typeof a.id === 'string' && isPlainObject(a.result)
+    )
+    .map((a) => ({
+      id: asString(a.id),
+      brandId: asString(a.brandId) || fallbackBrandId,
+      platform: (asString(a.platform) || 'Instagram') as SocialPlatform,
+      creativeGoal: asString(a.creativeGoal),
+      imageName: asString(a.imageName, 'creative.png'),
+      ...(typeof a.imagePreviewUrl === 'string' && a.imagePreviewUrl
+        ? { imagePreviewUrl: a.imagePreviewUrl }
+        : {}),
+      createdAt: asString(a.createdAt, new Date().toISOString()),
+      ...(typeof a.modelLabel === 'string' && a.modelLabel ? { modelLabel: a.modelLabel } : {}),
+      result: normalizeVisualAuditResult(a.result),
+    }));
+}
+
+export function saveVisualAudits(records: VisualAuditRecord[]): SaveResult {
+  const first = safeWrite(KEYS.VISUAL_AUDITS, records.slice(0, 30));
+  if (first.ok) return first;
+  const compacted = records.slice(0, 20).map((r) => ({
+    ...r,
+    imagePreviewUrl: undefined,
+  }));
+  return safeWrite(KEYS.VISUAL_AUDITS, compacted);
 }
 
 export function loadTheme(): 'light' | 'dark' {
@@ -837,10 +1091,17 @@ export function normalizeCompetitorResult(
     format: asString(f.format, 'Post'),
     role: asString(f.role, ''),
   }));
+  const sources = normalizeGroundingSourcesList(r.sources);
 
   return {
     platform: (asString(r.platform) || fallbackPlatform) as SocialPlatform,
     competitorName: asString(r.competitorName, fallbackName),
+    ...(typeof r.websiteUrl === 'string' && r.websiteUrl ? { websiteUrl: r.websiteUrl } : {}),
+    ...(typeof r.socialProfileUrl === 'string' && r.socialProfileUrl
+      ? { socialProfileUrl: r.socialProfileUrl }
+      : {}),
+    ...(typeof r.retrievedAt === 'string' && r.retrievedAt ? { retrievedAt: r.retrievedAt } : {}),
+    ...(sources ? { sources } : {}),
     positioningSummary: asString(r.positioningSummary),
     observedVsEstimatedNote: asString(r.observedVsEstimatedNote),
     contentFormatsUsed,
@@ -868,6 +1129,10 @@ export function loadCompetitorIntel(fallbackBrandId = BRANDLESS_SCOPE_ID): Platf
         brandId: asString(r.brandId) || fallbackBrandId,
         platform,
         competitorName,
+        ...(typeof r.websiteUrl === 'string' && r.websiteUrl ? { websiteUrl: r.websiteUrl } : {}),
+        ...(typeof r.socialProfileUrl === 'string' && r.socialProfileUrl
+          ? { socialProfileUrl: r.socialProfileUrl }
+          : {}),
         notes: asString(r.notes),
         createdAt: asString(r.createdAt, new Date().toISOString()),
         result: normalizeCompetitorResult(r.result, platform, competitorName),

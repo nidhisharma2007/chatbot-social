@@ -44,16 +44,19 @@ import {
   normalizeCanonicalPlatform,
   parseAnalyticsCsvAsync,
   summarizeAnalyticsRows,
+  summarizeDataQualityFromRows,
 } from '../utils/csvAnalytics';
 import { BloomCore } from './BloomCore';
 import { getPlatformHex, PlatformIcon } from './PlatformIcon';
 import { safeFetchJson } from '../utils/safeApi';
 import { CsvAiPromptPanel } from './CsvAiPromptPanel';
+import { CSV_FILE_ACCEPT } from '../utils/fileHelpers';
 
 interface AnalyticsViewProps {
   brand: BrandProfile | null;
   scopeId: string;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
   reports: AnalyticsReport[];
   labState?: AnalyticsLabWorkspaceState;
   onUpdateLabState?: (next: AnalyticsLabWorkspaceState) => void;
@@ -197,6 +200,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   brand,
   scopeId,
   aiConfig,
+  onUpdateAiConfig,
   reports,
   labState,
   onUpdateLabState,
@@ -641,6 +645,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     );
   }, [rawReport, reportFiles]);
 
+  const activeScopeQuality = useMemo(() => {
+    if (!rawReport) return null;
+    return summarizeDataQualityFromRows(scopedBaseData.rows, rawReport.dataQuality);
+  }, [rawReport, scopedBaseData.rows]);
+
   const finalizeMergedReport = async (
     items: { file: AnalyticsDatasetFile; rows: AnalyticsRow[] }[],
     options?: { targetExistingReport?: AnalyticsReport | null; preserveSelection?: boolean }
@@ -707,6 +716,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               focusedPlatform: detectedPlatList.length === 1 ? detectedPlatList[0] : '',
               selectedPlatforms: detectedPlatList,
               datasetToPlatformMapping: datasetMap,
+              dataQuality: merged.dataQuality,
               brand,
               aiConfig,
             }),
@@ -729,6 +739,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           duplicatesRemoved: merged.duplicatesRemoved,
           presentMetrics: merged.presentMetrics,
           warnings: merged.warnings,
+          dataQuality: merged.dataQuality,
           summary: merged.summary,
           platformBreakdown: merged.platformBreakdown,
           formatBreakdown: merged.formatBreakdown,
@@ -756,6 +767,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           duplicatesRemoved: merged.duplicatesRemoved,
           presentMetrics: merged.presentMetrics,
           warnings: merged.warnings,
+          dataQuality: merged.dataQuality,
           summary: merged.summary,
           platformBreakdown: merged.platformBreakdown,
           formatBreakdown: merged.formatBreakdown,
@@ -884,6 +896,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             focusedPlatform: effectivePlatforms.length === 1 ? effectivePlatforms[0] : '',
             selectedPlatforms: effectivePlatforms,
             datasetToPlatformMapping: datasetMap,
+            dataQuality: activeScopeQuality,
             brand,
             aiConfig,
           }),
@@ -1430,7 +1443,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       <input
         ref={replaceInputRef}
         type="file"
-        accept=".csv,.tsv,.txt"
+        accept={CSV_FILE_ACCEPT}
         onChange={handleReplaceFileInput}
         className="sr-only"
       />
@@ -1490,7 +1503,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <input
                 type="file"
                 multiple
-                accept=".csv,.tsv,.txt"
+                accept={CSV_FILE_ACCEPT}
                 onChange={(e) => handleFileInput(e, true)}
                 className="sr-only"
               />
@@ -1509,7 +1522,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             <input
               type="file"
               multiple
-              accept=".csv,.tsv,.txt"
+              accept={CSV_FILE_ACCEPT}
               onChange={(e) => handleFileInput(e, false)}
               className="sr-only"
             />
@@ -1754,7 +1767,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <input
             type="file"
             multiple
-            accept=".csv,.tsv,.txt"
+            accept={CSV_FILE_ACCEPT}
             onChange={(e) => handleFileInput(e, false)}
             className="sr-only"
           />
@@ -2045,6 +2058,65 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 );
               })}
             </div>
+
+            {/* Automated Data Hygiene & Messy-Row Audit */}
+            {activeScopeQuality && (
+              <div className="rounded-xl border border-slate-200/85 bg-slate-50/70 p-4 text-xs dark:border-slate-800 dark:bg-[#0D1528]/70">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      Data Quality &amp; Cleaning Audit
+                    </span>
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                        activeScopeQuality.qualityScore >= 85
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-300'
+                          : activeScopeQuality.qualityScore >= 65
+                          ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+                          : 'bg-rose-100 text-rose-800 dark:bg-rose-500/15 dark:text-rose-300'
+                      }`}
+                    >
+                      Health {activeScopeQuality.qualityScore}%
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                    <span>
+                      Clean rows: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.cleanRowCount}</strong>
+                      {activeScopeQuality.rawRowCount > activeScopeQuality.cleanRowCount
+                        ? ` / ${activeScopeQuality.rawRowCount} raw`
+                        : ''}
+                    </span>
+                    <span>
+                      Duplicates removed: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.duplicatesRemoved}</strong>
+                    </span>
+                    <span>
+                      Messy/summary/blank skipped:{' '}
+                      <strong className="text-slate-900 dark:text-slate-100">
+                        {activeScopeQuality.repeatedHeadersRemoved +
+                          activeScopeQuality.summaryRowsRemoved +
+                          activeScopeQuality.blankRowsRemoved}
+                      </strong>
+                    </span>
+                    <span>
+                      Rows with missing cells:{' '}
+                      <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.rowsWithMissingValues}</strong>
+                    </span>
+                  </div>
+                </div>
+
+                {activeScopeQuality.issues.length > 0 ? (
+                  <ul className="mt-2.5 list-disc space-y-1 pl-4 text-[11px] text-slate-600 dark:text-slate-300">
+                    {activeScopeQuality.issues.map((issue, idx) => (
+                      <li key={idx}>{issue}</li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    No duplicate rows, missing metric values, invalid dates, or messy summary rows detected in the active slice.
+                  </p>
+                )}
+              </div>
+            )}
           </section>
 
           {/* SECTION 3: FUNCTIONAL PLATFORM FILTER BAR */}
@@ -2286,12 +2358,37 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     )}
                   </div>
 
+                  {/* Single-Platform Formula & Provenance Disclosure */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/75 px-3.5 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-[#0D1528]/70 dark:text-slate-300">
+                    <span>
+                      <strong className="text-slate-800 dark:text-slate-100">Formula Disclosure:</strong>{' '}
+                      Engagement Rate = (Likes + Comments + Shares + Saves) ÷{' '}
+                      <span className="font-mono">
+                        {singlePlatformStats.primaryExposureLabel !== 'None'
+                          ? singlePlatformStats.primaryExposureLabel
+                          : 'Exposure (Reach / Views / Impressions)'}
+                      </span>{' '}
+                      × 100. Counts are <span className="font-semibold text-teal-700 dark:text-teal-300">VERIFIED</span>; rates/averages are{' '}
+                      <span className="font-semibold text-cyan-700 dark:text-cyan-300">DERIVED</span>.
+                    </span>
+                    {singlePlatformStats.unavailableMetrics.length > 0 && (
+                      <span className="font-medium text-amber-700 dark:text-amber-300">
+                        UNAVAILABLE: {singlePlatformStats.unavailableMetrics.join(', ')}
+                      </span>
+                    )}
+                  </div>
+
                   {/* Single-Platform Dynamic Supported KPI Grid */}
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                     <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Total Posts
-                      </p>
+                      <div className="flex items-center justify-between gap-1">
+                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                          Total Posts
+                        </p>
+                        <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                          Verified
+                        </span>
+                      </div>
                       <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                         <AnimatedNumber value={singlePlatformStats.totalPosts} />
                       </p>
@@ -2299,9 +2396,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasViews && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Total Views
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Total Views
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalViews} />
                         </p>
@@ -2310,9 +2412,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasImpressions && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Total Impressions
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Total Impressions
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalImpressions} />
                         </p>
@@ -2321,9 +2428,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasReach && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Total Reach
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Total Reach
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalReach} />
                         </p>
@@ -2332,9 +2444,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.engagementCalculable && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Engagement Rate
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Engagement Rate
+                          </p>
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-cyan-700 dark:text-cyan-300">
+                            Derived
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-cyan-700 dark:text-cyan-400 tabular-nums">
                           <AnimatedNumber
                             value={singlePlatformStats.avgEngagementRate}
@@ -2350,9 +2467,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       singlePlatformStats.availability.hasShares ||
                       singlePlatformStats.availability.hasSaves) && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Total Engagement
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Total Engagement
+                          </p>
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-cyan-700 dark:text-cyan-300">
+                            Derived
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalInteractions} />
                         </p>
@@ -2361,9 +2483,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasLikes && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Likes
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Likes
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalLikes} />
                         </p>
@@ -2372,9 +2499,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasComments && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Comments
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Comments
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalComments} />
                         </p>
@@ -2383,9 +2515,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasShares && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Shares
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Shares
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalShares} />
                         </p>
@@ -2394,9 +2531,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasSaves && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Saves
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Saves
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalSaves} />
                         </p>
@@ -2405,9 +2547,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasFollowerGain && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Follower Growth
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Follower Growth
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-teal-700 dark:text-teal-300 tabular-nums">
                           +<AnimatedNumber value={singlePlatformStats.totalFollowerGain} />
                         </p>
@@ -2416,9 +2563,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasClicks && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Link Clicks
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Link Clicks
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalClicks} />
                         </p>
@@ -2427,9 +2579,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasWatchTime && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Watch Time (min)
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Watch Time (min)
+                          </p>
+                          <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">
+                            Verified
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.totalWatchTimeMinutes} />
                         </p>
@@ -2438,9 +2595,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
                     {singlePlatformStats.availability.hasCtr && (
                       <div className="rounded-xl border border-slate-200/90 bg-white/85 p-4 backdrop-blur-xl dark:border-slate-800 dark:bg-[#0A101F]/85">
-                        <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                          Avg CTR
-                        </p>
+                        <div className="flex items-center justify-between gap-1">
+                          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                            Avg CTR
+                          </p>
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-cyan-700 dark:text-cyan-300">
+                            Derived
+                          </span>
+                        </div>
                         <p className="mt-1 font-mono text-2xl font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                           <AnimatedNumber value={singlePlatformStats.avgCtr} decimals={2} suffix="%" />
                         </p>
@@ -2995,16 +3157,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                       </div>
                     </div>
 
-                    {crossPlatformComparison.metricCompatibilityNotices.length > 0 && (
-                      <div className="rounded-lg border border-slate-200/85 bg-slate-50/80 px-3.5 py-2.5 text-xs text-slate-600 space-y-1 dark:border-slate-800 dark:bg-[#0D1528]/80 dark:text-slate-300">
-                        <p className="font-semibold text-slate-800 dark:text-slate-200">
-                          Metric Definition &amp; Compatibility Notes
-                        </p>
-                        {crossPlatformComparison.metricCompatibilityNotices.map((note, idx) => (
-                          <p key={idx}>• {note}</p>
-                        ))}
-                      </div>
-                    )}
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-50/75 px-3.5 py-2.5 text-xs text-amber-950 space-y-1 dark:border-amber-400/25 dark:bg-amber-950/25 dark:text-amber-200">
+                      <p className="font-semibold">
+                        Metric Definition, Formula &amp; Cross-Platform Compatibility Disclosure
+                      </p>
+                      <p>
+                        • <strong>Formula:</strong> Engagement Rate = (Likes + Comments + Shares + Saves) ÷ Native Exposure × 100.
+                        Direct CSV totals are <strong>VERIFIED</strong>; rates/averages are <strong>DERIVED</strong>; missing columns are <strong>UNAVAILABLE</strong>.
+                      </p>
+                      <p>
+                        • <strong>Compatibility Warning:</strong> Instagram Reach (unique accounts), YouTube Views (playback counts), and LinkedIn Impressions (feed appearances) are not identical 1:1 measurements—compare per-platform rates with their native denominators rather than summing raw exposure blindly.
+                      </p>
+                      {crossPlatformComparison.metricCompatibilityNotices.map((note, idx) => (
+                        <p key={idx}>• {note}</p>
+                      ))}
+                    </div>
                   </div>
 
                   {/* Best-Performing Platform By Metric */}
@@ -3071,58 +3238,84 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         ) : (
                           <div className="grid grid-cols-2 gap-2.5 text-xs">
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">Posts</p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">Posts</p>
+                                <span className="text-[9px] font-semibold uppercase text-teal-700 dark:text-teal-300">Verified</span>
+                              </div>
                               <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                                 {pStats.totalPosts}
                               </p>
                             </div>
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                {pStats.primaryExposureLabel !== 'None'
-                                  ? `${pStats.primaryExposureLabel} (Native)`
-                                  : 'Exposure'}
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  {pStats.primaryExposureLabel !== 'None'
+                                    ? `${pStats.primaryExposureLabel} (Native)`
+                                    : 'Exposure'}
+                                </p>
+                                <span className={`text-[9px] font-semibold uppercase ${pStats.primaryExposureLabel !== 'None' ? 'text-teal-700 dark:text-teal-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                                  {pStats.primaryExposureLabel !== 'None' ? 'Verified' : 'Unavailable'}
+                                </span>
+                              </div>
                               <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                                 {pStats.primaryExposureLabel !== 'None'
                                   ? pStats.primaryExposureValue.toLocaleString()
-                                  : 'N/A'}
+                                  : 'Unavailable'}
                               </p>
                             </div>
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                Avg Eng. Rate
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Avg Eng. Rate
+                                </p>
+                                <span className={`text-[9px] font-semibold uppercase ${pStats.availability.engagementCalculable ? 'text-cyan-700 dark:text-cyan-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                                  {pStats.availability.engagementCalculable ? 'Derived' : 'Unavailable'}
+                                </span>
+                              </div>
                               <p className="mt-0.5 font-mono text-sm font-semibold text-cyan-700 dark:text-cyan-300 tabular-nums">
                                 {pStats.availability.engagementCalculable
                                   ? `${pStats.avgEngagementRate}%`
-                                  : 'N/A'}
+                                  : 'Unavailable'}
                               </p>
                             </div>
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                Interactions
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Interactions
+                                </p>
+                                <span className="text-[9px] font-semibold uppercase text-cyan-700 dark:text-cyan-300">Derived</span>
+                              </div>
                               <p className="mt-0.5 font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                                 {pStats.totalInteractions.toLocaleString()}
                               </p>
                             </div>
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                Saves / Shares
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Saves / Shares
+                                </p>
+                                <span className={`text-[9px] font-semibold uppercase ${pStats.availability.hasSaves || pStats.availability.hasShares ? 'text-teal-700 dark:text-teal-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                                  {pStats.availability.hasSaves || pStats.availability.hasShares ? 'Verified' : 'Unavailable'}
+                                </span>
+                              </div>
                               <p className="mt-0.5 font-mono text-xs font-medium text-slate-800 dark:text-slate-200 tabular-nums">
                                 {pStats.availability.hasSaves ? pStats.totalSaves.toLocaleString() : 'N/A'} /{' '}
                                 {pStats.availability.hasShares ? pStats.totalShares.toLocaleString() : 'N/A'}
                               </p>
                             </div>
                             <div className="rounded-lg bg-slate-50/80 p-2.5 dark:bg-[#0D1528]">
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">
-                                Follower Growth
-                              </p>
+                              <div className="flex items-center justify-between gap-1">
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Follower Growth
+                                </p>
+                                <span className={`text-[9px] font-semibold uppercase ${pStats.availability.hasFollowerGain ? 'text-teal-700 dark:text-teal-300' : 'text-amber-700 dark:text-amber-300'}`}>
+                                  {pStats.availability.hasFollowerGain ? 'Verified' : 'Unavailable'}
+                                </span>
+                              </div>
                               <p className="mt-0.5 font-mono text-xs font-semibold text-teal-700 dark:text-teal-300 tabular-nums">
                                 {pStats.availability.hasFollowerGain
                                   ? `+${pStats.totalFollowerGain.toLocaleString()}`
-                                  : 'Not in CSV'}
+                                  : 'Unavailable'}
                               </p>
                             </div>
                           </div>
@@ -3389,6 +3582,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 uploadedButUnselectedPlatforms={uploadedButUnselectedPlatforms}
                 onIncludePlatform={handleIncludePlatformFromAi}
                 aiConfig={aiConfig}
+                onUpdateAiConfig={onUpdateAiConfig}
                 quickPrompts={contextualStarterPrompts}
                 extraContext={{
                   goal,
@@ -3403,6 +3597,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                         .sort();
                       return ds.length > 0 ? { earliest: ds[0], latest: ds[ds.length - 1] } : null;
                     })(),
+                  ...(activeScopeQuality ? { dataQuality: activeScopeQuality } : {}),
                   ...datasetAiMetadata,
                   ...(crossPlatformComparison
                     ? {
@@ -3648,30 +3843,39 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                             </td>
                           )}
                           <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                            {(row.presentMetrics?.impressions && !row.presentMetrics?.views && !row.presentMetrics?.reach
-                              ? row.impressions || 0
-                              : row.presentMetrics?.reach && !row.presentMetrics?.views
-                              ? row.reach
-                              : row.views
-                            ).toLocaleString()}
+                            {row.missingFields?.includes('views') &&
+                            row.missingFields?.includes('reach') &&
+                            row.views === 0
+                              ? '—'
+                              : (row.presentMetrics?.impressions && !row.presentMetrics?.views && !row.presentMetrics?.reach
+                                  ? row.impressions || 0
+                                  : row.presentMetrics?.reach && !row.presentMetrics?.views
+                                  ? row.reach
+                                  : row.views
+                                ).toLocaleString()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                            {row.presentMetrics && !row.presentMetrics.likes
+                            {(row.presentMetrics && !row.presentMetrics.likes) ||
+                            (row.missingFields?.includes('likes') && row.likes === 0)
                               ? '—'
                               : row.likes.toLocaleString()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                            {row.presentMetrics && !row.presentMetrics.saves
+                            {(row.presentMetrics && !row.presentMetrics.saves) ||
+                            (row.missingFields?.includes('saves') && row.saves === 0)
                               ? '—'
                               : row.saves.toLocaleString()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                            {row.presentMetrics && !row.presentMetrics.shares
+                            {(row.presentMetrics && !row.presentMetrics.shares) ||
+                            (row.missingFields?.includes('shares') && row.shares === 0)
                               ? '—'
                               : row.shares.toLocaleString()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs font-semibold text-cyan-700 dark:text-cyan-400 tabular-nums">
-                            {row.engagementRate}%
+                            {row.reach === 0 && row.views === 0 && (row.impressions ?? 0) === 0
+                              ? '—'
+                              : `${row.engagementRate}%`}
                           </td>
                         </tr>
                       ))}

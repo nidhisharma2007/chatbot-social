@@ -76,11 +76,18 @@ export interface AttachmentFile {
 export interface GroundingSource {
   title: string;
   uri: string;
+  domain?: string;
+  publishedDate?: string;
+  retrievedAt?: string;
+  snippet?: string;
 }
 
 export interface PlatformContentPack {
   platform: SocialPlatform;
   format: string;
+  creativeTitle?: string;
+  creativeObjective?: string;
+  audienceInsight?: string;
   hook: string;
   body: string;
   cta: string;
@@ -89,7 +96,19 @@ export interface PlatformContentPack {
   visualSubtext?: string;
   visualKicker?: string;
   visualStyle?: 'editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame';
-  aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9';
+  aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
+  imageGenerationPrompt?: string;
+  compositionInstructions?: string;
+  colorTypographySpec?: string;
+  whyItFitsPlatform?: string;
+  trendSources?: GroundingSource[];
+  generatedImageUrl?: string;
+  generatedImageModel?: string;
+  referenceImageUrl?: string;
+  imageGenerationStatus?: 'generated' | 'preview_only' | 'svg_design' | 'text_only' | 'unavailable';
+  imageUnavailableReason?: string;
+  attemptedImageModels?: string[];
+  visualRenderMode?: 'ai_image' | 'html_css_preview' | 'svg_design' | 'text_concept';
   seoKeywords: string[];
   hashtags: string[];
   postingNote: string;
@@ -117,6 +136,7 @@ export interface AiModelInfo {
   supportsVision: boolean;
   supportsJson: boolean;
   supportsSearchGrounding?: boolean;
+  supportsImageGeneration?: boolean;
   contextLength?: number;
   note?: string;
 }
@@ -189,9 +209,21 @@ export interface ChatSession {
   updatedAt: string;
 }
 
+export interface VisualAuditPillarScore {
+  score: number;
+  explanation: string;
+}
+
 export interface VisualAuditResult {
   creativeType: string;
   overallEvaluation: string;
+  subjectiveScoringDisclaimer?: string;
+  pillarScores?: {
+    thumbstop: VisualAuditPillarScore;
+    compositionHierarchy: VisualAuditPillarScore;
+    colorTypography: VisualAuditPillarScore;
+    brandFit: VisualAuditPillarScore;
+  };
   composition: {
     subjectPlacement: string;
     framing: string;
@@ -216,8 +248,10 @@ export interface VisualAuditResult {
   };
   strengths: string[];
   weaknesses: string[];
+  platformImprovements?: string[];
   improvementOpportunities: string[];
   recommendedChanges: string[];
+  imageGenerationPrompt?: string;
   redesignedDirection: {
     conceptTitle: string;
     creativeDirection: string;
@@ -228,6 +262,18 @@ export interface VisualAuditResult {
     visualStorytelling: string;
     editingNotes: string;
   };
+}
+
+export interface VisualAuditRecord {
+  id: string;
+  brandId: string;
+  platform: SocialPlatform;
+  creativeGoal: string;
+  imageName: string;
+  imagePreviewUrl?: string;
+  createdAt: string;
+  modelLabel?: string;
+  result: VisualAuditResult;
 }
 
 export interface StoryboardScene {
@@ -343,6 +389,10 @@ export interface AnalyticsRow {
   sourceFileId?: string;
   sourceFileName?: string;
   presentMetrics?: Record<string, boolean>;
+  missingFields?: string[];
+  hadMalformedCell?: boolean;
+  isSyntheticDate?: boolean;
+  isSyntheticTitle?: boolean;
 }
 
 export type DatasetColumnKey =
@@ -372,6 +422,24 @@ export type DatasetPlatformConfidence =
   | 'manual'
   | 'unidentified';
 
+export interface DatasetQualityReport {
+  rawRowCount: number;
+  cleanRowCount: number;
+  duplicatesRemoved: number;
+  repeatedHeadersRemoved: number;
+  summaryRowsRemoved: number;
+  blankRowsRemoved: number;
+  skippedPreambleRows: number;
+  malformedRowsCount: number;
+  rowsWithMissingValues: number;
+  totalMissingCells: number;
+  invalidDateRowsCount: number;
+  anomalousMetricRowsCount: number;
+  missingByField: Record<string, number>;
+  qualityScore: number;
+  issues: string[];
+}
+
 export interface AnalyticsDatasetFile {
   id: string;
   fileName: string;
@@ -388,6 +456,7 @@ export interface AnalyticsDatasetFile {
   columnMapping: AnalyticsColumnMapping;
   presentMetrics: Record<string, boolean>;
   warnings: string[];
+  dataQuality?: DatasetQualityReport;
 }
 
 export interface AnalyticsLabWorkspaceState {
@@ -442,6 +511,7 @@ export interface AnalyticsReport {
   duplicatesRemoved?: number;
   presentMetrics?: Record<string, boolean>;
   warnings?: string[];
+  dataQuality?: DatasetQualityReport;
   summary: AnalyticsSummary;
   platformBreakdown: BreakdownMetric[];
   formatBreakdown: BreakdownMetric[];
@@ -481,9 +551,27 @@ export interface PostDeepDiveRecord {
   result: PostDeepDiveResult;
 }
 
+export interface PlatformPlaybookResult {
+  platform: SocialPlatform;
+  summary: string;
+  nativeFormats: { format: string; bestFor: string; idealLength: string }[];
+  hookPatterns: string[];
+  postingCadence: string;
+  primaryKpis: { kpi: string; whyItMatters: string }[];
+  audienceBehaviours: string[];
+  commonMistakes: string[];
+  currentTrendsNote: string;
+  retrievedAt?: string;
+  sources?: GroundingSource[];
+}
+
 export interface PlatformCompetitorResult {
   platform: SocialPlatform;
   competitorName: string;
+  websiteUrl?: string;
+  socialProfileUrl?: string;
+  retrievedAt?: string;
+  sources?: GroundingSource[];
   positioningSummary: string;
   observedVsEstimatedNote: string;
   contentFormatsUsed: { format: string; role: string }[];
@@ -500,6 +588,8 @@ export interface PlatformCompetitorRecord {
   brandId: string;
   platform: SocialPlatform;
   competitorName: string;
+  websiteUrl?: string;
+  socialProfileUrl?: string;
   notes: string;
   createdAt: string;
   result: PlatformCompetitorResult;
@@ -560,5 +650,6 @@ export interface CsvAiConversationItem {
   modelLabel?: string;
   response?: CsvAiPromptResponse;
   error?: string;
+  fallbackCandidates?: FallbackCandidate[];
 }
 

@@ -4,12 +4,15 @@ import {
   AlertCircle,
   ArrowUpRight,
   BarChart3,
+  BookOpen,
   CalendarRange,
   Check,
   Clock,
   Copy,
+  ExternalLink,
   FileSearch,
   GitCompare,
+  Globe,
   Layers,
   Lightbulb,
   Pause,
@@ -32,6 +35,7 @@ import {
   BrandProfile,
   PlatformCompetitorRecord,
   PlatformCompetitorResult,
+  PlatformPlaybookResult,
   PostDeepDiveRecord,
   PostDeepDiveResult,
   SocialPlatform,
@@ -46,10 +50,11 @@ import {
   computePlatformStats,
   PLATFORM_SPECS,
 } from '../utils/platformIntel';
-import { fileToAttachment } from '../utils/fileHelpers';
+import { CSV_FILE_ACCEPT, fileToAttachment, IMAGE_FILE_ACCEPT } from '../utils/fileHelpers';
 import { BloomCore } from './BloomCore';
 import { safeFetchJson } from '../utils/safeApi';
 import { CsvAiPromptPanel } from './CsvAiPromptPanel';
+import { copyTextToClipboard } from '../utils/clipboard';
 import { getPlatformHex, PlatformIcon } from './PlatformIcon';
 
 interface PlatformWorkspaceViewProps {
@@ -76,6 +81,7 @@ interface PlatformWorkspaceViewProps {
 
 type SinglePlatformTab =
   | 'overview'
+  | 'playbook'
   | 'post_analysis'
   | 'competitors'
   | 'audience'
@@ -179,8 +185,20 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   const [postError, setPostError] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Platform Strategy & Playbook state
+  const [playbookMap, setPlaybookMap] = useState<Record<string, PlatformPlaybookResult>>({});
+  const [playbookGoal, setPlaybookGoal] = useState(
+    brand?.goals || 'Organic Growth, Saves & Conversions'
+  );
+  const [playbookUseGrounding, setPlaybookUseGrounding] = useState(true);
+  const [isLoadingPlaybook, setIsLoadingPlaybook] = useState(false);
+  const [playbookError, setPlaybookError] = useState('');
+
   // Platform Competitor Intelligence state
   const [competitorName, setCompetitorName] = useState('');
+  const [competitorWebsiteUrl, setCompetitorWebsiteUrl] = useState('');
+  const [competitorSocialUrl, setCompetitorSocialUrl] = useState('');
+  const [competitorUseGrounding, setCompetitorUseGrounding] = useState(true);
   const [competitorNotes, setCompetitorNotes] = useState('');
   const [competitorCsvByPlatform, setCompetitorCsvByPlatform] = useState<
     Record<string, { fileName: string; rows: AnalyticsRow[] }>
@@ -208,6 +226,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
     setPlayIndex(null);
     setIsPlaying(false);
     setPlatformAiError('');
+    setPlaybookError('');
     setPostError('');
     setCompetitorError('');
     setSelectedMetricsRow(null);
@@ -300,12 +319,24 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         isSample: false,
         fileName: file.name,
         createdAt: new Date().toISOString(),
+        files: [parsed.fileMeta],
+        duplicatesRemoved: parsed.fileMeta.duplicatesRemoved,
+        presentMetrics: parsed.fileMeta.presentMetrics,
+        warnings: parsed.warnings,
+        dataQuality: parsed.dataQuality,
         summary: parsed.summary,
         platformBreakdown: parsed.platformBreakdown,
         formatBreakdown: parsed.formatBreakdown,
         rows: parsed.rows,
         aiInsights: {
-          verifiedFindings: [`Parsed ${parsed.summary.totalPosts} posts from ${file.name}.`],
+          verifiedFindings: [
+            `Parsed ${parsed.summary.totalPosts} clean posts from ${file.name}${
+              parsed.dataQuality.duplicatesRemoved > 0
+                ? ` (${parsed.dataQuality.duplicatesRemoved} duplicates removed)`
+                : ''
+            }.`,
+            ...parsed.dataQuality.issues.slice(0, 2),
+          ],
           aiEstimates: ['Click "Run Platform AI Diagnosis" to generate strategic insights.'],
           contentRankingsSummary: `Best post: ${parsed.summary.bestPostTitle}`,
           audienceAndFormatPatterns: `Top format: ${parsed.summary.topFormat}`,
@@ -364,6 +395,51 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
       );
     } finally {
       setIsLoadingPlatformAi(false);
+    }
+  };
+
+  const handleGeneratePlaybook = async () => {
+    if (isLoadingPlaybook) return;
+    setIsLoadingPlaybook(true);
+    setPlaybookError('');
+    try {
+      const data = await safeFetchJson<PlatformPlaybookResult>(
+        '/api/bloom/platform-playbook',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            platform: focusedPlatform,
+            goal: playbookGoal.trim() || brand?.goals || 'Organic Growth, Saves & Conversions',
+            useWebGrounding: playbookUseGrounding,
+            brand,
+            aiConfig,
+          }),
+        },
+        `Failed to generate ${focusedPlatform} playbook.`
+      );
+      setPlaybookMap((prev) => ({
+        ...prev,
+        [`${scopeId}:${focusedPlatform}`]: {
+          platform: data?.platform || focusedPlatform,
+          summary: data?.summary || '',
+          nativeFormats: Array.isArray(data?.nativeFormats) ? data.nativeFormats : [],
+          hookPatterns: Array.isArray(data?.hookPatterns) ? data.hookPatterns : [],
+          postingCadence: data?.postingCadence || '',
+          primaryKpis: Array.isArray(data?.primaryKpis) ? data.primaryKpis : [],
+          audienceBehaviours: Array.isArray(data?.audienceBehaviours) ? data.audienceBehaviours : [],
+          commonMistakes: Array.isArray(data?.commonMistakes) ? data.commonMistakes : [],
+          currentTrendsNote: data?.currentTrendsNote || '',
+          retrievedAt: data?.retrievedAt,
+          sources: Array.isArray(data?.sources) ? data.sources : [],
+        },
+      }));
+    } catch (err) {
+      setPlaybookError(
+        err instanceof Error ? err.message : `Unable to generate ${focusedPlatform} playbook.`
+      );
+    } finally {
+      setIsLoadingPlaybook(false);
     }
   };
 
@@ -475,6 +551,9 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
           body: JSON.stringify({
             platform: focusedPlatform,
             competitorName: competitorName.trim(),
+            websiteUrl: competitorWebsiteUrl.trim() || undefined,
+            socialProfileUrl: competitorSocialUrl.trim() || undefined,
+            useWebGrounding: competitorUseGrounding,
             notes: `${competitorNotes.trim()}${csvSnippet}`.trim(),
             goal: brand?.goals || '',
             brand,
@@ -488,11 +567,17 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         brandId: scopeId,
         platform: focusedPlatform,
         competitorName: competitorName.trim(),
+        websiteUrl: data?.websiteUrl || competitorWebsiteUrl.trim() || undefined,
+        socialProfileUrl: data?.socialProfileUrl || competitorSocialUrl.trim() || undefined,
         notes: competitorNotes.trim(),
         createdAt: new Date().toISOString(),
         result: {
           platform: data?.platform || focusedPlatform,
           competitorName: data?.competitorName || competitorName.trim(),
+          websiteUrl: data?.websiteUrl || competitorWebsiteUrl.trim() || undefined,
+          socialProfileUrl: data?.socialProfileUrl || competitorSocialUrl.trim() || undefined,
+          retrievedAt: data?.retrievedAt,
+          sources: Array.isArray(data?.sources) ? data.sources : [],
           positioningSummary: data?.positioningSummary || '',
           observedVsEstimatedNote: data?.observedVsEstimatedNote || '',
           contentFormatsUsed: Array.isArray(data?.contentFormatsUsed)
@@ -516,6 +601,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
       };
       onAddCompetitorIntel(record);
       setCompetitorName('');
+      setCompetitorWebsiteUrl('');
+      setCompetitorSocialUrl('');
       setCompetitorNotes('');
     } catch (err) {
       setCompetitorError(
@@ -537,12 +624,10 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   };
 
   const copyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1800);
-    } catch {
-      // Ignore
     }
   };
 
@@ -595,6 +680,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
 
   const currentAiDiagnosis =
     platformAiMap[`${activeReport?.id || 'ds'}:${focusedPlatform}:${datePreset}`] || null;
+  const currentPlaybook = playbookMap[`${scopeId}:${focusedPlatform}`] || null;
 
   const maxFormatEr = Math.max(
     ...stats.formatBreakdown.map((f) => f.avgEngagementRate),
@@ -619,7 +705,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         <div className="flex items-start gap-4">
           <BloomCore
             state={
-              isLoadingPlatformAi || isAnalyzingPost || isAnalyzingCompetitor
+              isLoadingPlatformAi || isLoadingPlaybook || isAnalyzingPost || isAnalyzingCompetitor
                 ? 'analysing'
                 : isPlaying
                 ? 'generating'
@@ -651,7 +737,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
           <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-cyan-500/40 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200 whitespace-nowrap">
             <Upload className="h-3.5 w-3.5 text-cyan-500" />
             <span>Upload CSV</span>
-            <input type="file" accept=".csv,.tsv,.txt" onChange={handleCsvUpload} className="sr-only" />
+            <input type="file" accept={CSV_FILE_ACCEPT} onChange={handleCsvUpload} className="sr-only" />
           </label>
 
           <button
@@ -1301,6 +1387,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
               {(
                 [
                   { id: 'overview', label: 'Overview & Analytics', icon: BarChart3 },
+                  { id: 'playbook', label: 'Strategy Playbook', icon: BookOpen },
                   { id: 'post_analysis', label: 'Individual Post Analysis', icon: FileSearch },
                   { id: 'competitors', label: 'Competitor Intelligence', icon: Users },
                   { id: 'audience', label: 'Audience Insights', icon: TrendingUp },
@@ -1405,7 +1492,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 dark:bg-cyan-500 dark:text-slate-950">
                       <Upload className="h-3.5 w-3.5" />
                       <span>Upload CSV</span>
-                      <input type="file" accept=".csv,.tsv,.txt" onChange={handleCsvUpload} className="sr-only" />
+                      <input type="file" accept={CSV_FILE_ACCEPT} onChange={handleCsvUpload} className="sr-only" />
                     </label>
                     <button
                       type="button"
@@ -1745,6 +1832,238 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
             </div>
           )}
 
+          {/* SECTION 1B: PLATFORM STRATEGY & PLAYBOOK */}
+          {singleTab === 'playbook' && (
+            <div className="space-y-6">
+              <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-6 space-y-4 dark:border-slate-800/90 dark:bg-[#0A101F]/85">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                      {focusedPlatform} Strategy &amp; Native Playbook
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      Generate {focusedPlatform}-native content formats, hook frameworks, posting cadence, KPIs, audience behaviours, and mistakes to avoid{brand ? ` tailored to ${brand.name}` : ''}.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setPlaybookUseGrounding((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      playbookUseGrounding
+                        ? 'border-cyan-500/40 bg-cyan-50/80 text-cyan-800 dark:bg-cyan-500/15 dark:text-cyan-200'
+                        : 'border-slate-200 bg-white text-slate-600 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-400'
+                    }`}
+                  >
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{playbookUseGrounding ? 'Live Web Grounding On' : 'Web Grounding Off'}</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                  <div className="flex-1">
+                    <label
+                      htmlFor="playbook-goal-input"
+                      className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Playbook Focus / Strategic Goal
+                    </label>
+                    <input
+                      id="playbook-goal-input"
+                      type="text"
+                      value={playbookGoal}
+                      onChange={(e) => setPlaybookGoal(e.target.value)}
+                      placeholder={`e.g., Grow ${focusedPlatform} saves, discovery & product signups`}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoadingPlaybook}
+                    onClick={handleGeneratePlaybook}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 dark:bg-cyan-500 dark:text-slate-950 whitespace-nowrap"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>
+                      {isLoadingPlaybook
+                        ? `Building ${focusedPlatform} Playbook...`
+                        : `Generate ${focusedPlatform} Playbook`}
+                    </span>
+                  </button>
+                </div>
+
+                {playbookError && (
+                  <p role="alert" className="text-xs text-rose-500">
+                    {playbookError}
+                  </p>
+                )}
+
+                {!currentPlaybook && !isLoadingPlaybook && (
+                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 space-y-2 dark:border-slate-800 dark:bg-[#0D1528]/60 dark:text-slate-300">
+                    <p className="font-semibold text-slate-800 dark:text-slate-100">
+                      Baseline {focusedPlatform} Native Guidance
+                    </p>
+                    <p>{spec.studioGuidance}</p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Native formats: {spec.nativeFormats.join(' · ')}
+                    </p>
+                  </div>
+                )}
+
+                {isLoadingPlaybook && (
+                  <div className="space-y-3 pt-2">
+                    <div className="h-4 w-2/3 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+                    <div className="h-24 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+                  </div>
+                )}
+
+                {currentPlaybook && !isLoadingPlaybook && (
+                  <div className="space-y-5 border-t border-slate-200/80 pt-5 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+                        <PlatformIcon platform={currentPlaybook.platform} size={14} />
+                        <span>{currentPlaybook.platform} Strategy Overview</span>
+                      </span>
+                      {currentPlaybook.retrievedAt && (
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          Generated {new Date(currentPlaybook.retrievedAt).toLocaleString()}
+                        </span>
+                      )}
+                    </div>
+
+                    <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+                      {currentPlaybook.summary}
+                    </p>
+
+                    {currentPlaybook.currentTrendsNote && (
+                      <div className="rounded-lg border border-cyan-500/25 bg-cyan-50/60 px-3.5 py-2.5 text-xs text-cyan-950 dark:border-cyan-400/25 dark:bg-cyan-950/25 dark:text-cyan-200">
+                        <span className="font-semibold">Current Platform Dynamics: </span>
+                        {currentPlaybook.currentTrendsNote}
+                      </div>
+                    )}
+
+                    {/* Native Formats */}
+                    <div>
+                      <h4 className="mb-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        Native Formats &amp; Ideal Structure
+                      </h4>
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                        {currentPlaybook.nativeFormats.map((nf, idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-lg border border-slate-200/80 bg-slate-50/75 p-3.5 text-xs dark:border-slate-800 dark:bg-[#0D1528]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-cyan-700 dark:text-cyan-300">
+                                {nf.format}
+                              </span>
+                              <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-[#060A15] dark:text-slate-300">
+                                {nf.idealLength}
+                              </span>
+                            </div>
+                            <p className="mt-1.5 text-slate-600 dark:text-slate-300">{nf.bestFor}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Hooks + Cadence + KPIs */}
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 text-xs">
+                      <div className="rounded-lg border border-slate-200/80 bg-slate-50/65 p-4 dark:border-slate-800 dark:bg-[#0D1528]/80">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">
+                          Proven {currentPlaybook.platform} Hook Patterns
+                        </p>
+                        <ul className="mt-2 list-disc space-y-1.5 pl-4 text-slate-700 dark:text-slate-300">
+                          {currentPlaybook.hookPatterns.map((hp, i) => (
+                            <li key={i}>{hp}</li>
+                          ))}
+                        </ul>
+                        <p className="mt-3 border-t border-slate-200/70 pt-2.5 text-slate-600 dark:border-slate-800 dark:text-slate-400">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            Recommended Cadence:{' '}
+                          </span>
+                          {currentPlaybook.postingCadence}
+                        </p>
+                      </div>
+
+                      <div className="rounded-lg border border-slate-200/80 bg-slate-50/65 p-4 dark:border-slate-800 dark:bg-[#0D1528]/80">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">
+                          Primary KPIs to Track
+                        </p>
+                        <ul className="mt-2 space-y-2">
+                          {currentPlaybook.primaryKpis.map((k, i) => (
+                            <li key={i} className="text-slate-700 dark:text-slate-300">
+                              <span className="font-semibold text-cyan-700 dark:text-cyan-300">
+                                {k.kpi}:
+                              </span>{' '}
+                              {k.whyItMatters}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+
+                    {/* Audience Behaviours + Common Mistakes */}
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2 text-xs">
+                      <div>
+                        <p className="font-semibold text-teal-700 dark:text-teal-300">
+                          Audience Discovery &amp; Behaviour
+                        </p>
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-700 dark:text-slate-300">
+                          {currentPlaybook.audienceBehaviours.map((ab, i) => (
+                            <li key={i}>{ab}</li>
+                          ))}
+                        </ul>
+                      </div>
+                      <div>
+                        <p className="font-semibold text-rose-700 dark:text-rose-300">
+                          Common Mistakes to Avoid
+                        </p>
+                        <ul className="mt-1.5 list-disc space-y-1 pl-4 text-slate-700 dark:text-slate-300">
+                          {currentPlaybook.commonMistakes.map((cm, i) => (
+                            <li key={i}>{cm}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+
+                    {/* Grounding Citations */}
+                    {currentPlaybook.sources && currentPlaybook.sources.length > 0 && (
+                      <div className="rounded-lg border border-slate-200/80 bg-slate-50/80 p-3.5 text-xs dark:border-slate-800 dark:bg-[#0D1528]">
+                        <p className="font-semibold text-slate-800 dark:text-slate-200">
+                          Grounded Public Sources
+                        </p>
+                        <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          {currentPlaybook.sources.map((src, idx) => (
+                            <a
+                              key={`${src.uri}-${idx}`}
+                              href={src.uri}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="flex items-start justify-between gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-2 text-[11px] hover:border-cyan-500/50 dark:border-slate-800 dark:bg-[#060A15]"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-medium text-cyan-700 dark:text-cyan-300">
+                                  {src.title || src.domain || src.uri}
+                                </p>
+                                {(src.domain || src.publishedDate) && (
+                                  <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">
+                                    {[src.domain, src.publishedDate].filter(Boolean).join(' · ')}
+                                  </p>
+                                )}
+                              </div>
+                              <ExternalLink className="h-3 w-3 shrink-0 text-slate-400" />
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* SECTION 2: INDIVIDUAL POST ANALYSIS */}
           {singleTab === 'post_analysis' && (
             <div className="space-y-6">
@@ -1867,14 +2186,24 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                       </span>
                       <input
                         type="file"
-                        accept="image/*"
+                        accept={IMAGE_FILE_ACCEPT}
                         onChange={async (e) => {
                           const file = e.target.files?.[0];
                           if (!file) return;
-                          const att = await fileToAttachment(file);
-                          setPostImageBase64(att.base64Data || '');
-                          setPostImageMime(att.mimeType || 'image/jpeg');
-                          setPostImagePreview(att.previewUrl || '');
+                          setPostError('');
+                          try {
+                            const att = await fileToAttachment(file);
+                            if (!att.base64Data || !att.previewUrl) {
+                              throw new Error('Please upload a PNG, JPG, WebP, GIF, HEIC, or AVIF image file.');
+                            }
+                            setPostImageBase64(att.base64Data);
+                            setPostImageMime(att.mimeType || 'image/jpeg');
+                            setPostImagePreview(att.previewUrl);
+                          } catch (err) {
+                            setPostError(err instanceof Error ? err.message : 'Unable to attach creative image.');
+                          } finally {
+                            e.target.value = '';
+                          }
                         }}
                         className="sr-only"
                       />
@@ -1962,11 +2291,14 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                           </div>
 
                           {verifiedMetrics.length > 0 && (
-                            <div className="text-xs text-slate-600 dark:text-slate-400">
-                              <span className="font-semibold text-slate-800 dark:text-slate-200">
-                                Verified Metrics Used:{' '}
-                              </span>
-                              {verifiedMetrics.join(' · ')}
+                            <div className="rounded-lg border border-emerald-500/30 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-950 dark:border-emerald-400/25 dark:bg-emerald-950/25 dark:text-emerald-200">
+                              <div className="flex items-center gap-2">
+                                <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-white dark:bg-emerald-500 dark:text-slate-950">
+                                  Verified CSV Metric
+                                </span>
+                                <span className="font-semibold">Measured Performance Inputs</span>
+                              </div>
+                              <p className="mt-1">{verifiedMetrics.join(' · ')}</p>
                             </div>
                           )}
 
@@ -1977,9 +2309,14 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                             </div>
                           )}
 
-                          <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
-                            {r.whyItPerformed}
-                          </p>
+                          <div className="space-y-2">
+                            <span className="inline-block rounded bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-700 dark:text-violet-300">
+                              Qualitative Creative Evaluation &amp; Predictions
+                            </span>
+                            <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-300">
+                              {r.whyItPerformed}
+                            </p>
+                          </div>
 
                           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
                             <div>
@@ -2135,9 +2472,54 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                       required
                       value={competitorName}
                       onChange={(e) => setCompetitorName(e.target.value)}
-                      placeholder={`e.g., @competitor on ${focusedPlatform}`}
+                      placeholder={`e.g., Hydro Flask or @competitor on ${focusedPlatform}`}
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
                     />
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Website URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={competitorWebsiteUrl}
+                        onChange={(e) => setCompetitorWebsiteUrl(e.target.value)}
+                        placeholder="https://competitor.com"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        {focusedPlatform} Profile URL (Optional)
+                      </label>
+                      <input
+                        type="url"
+                        value={competitorSocialUrl}
+                        onChange={(e) => setCompetitorSocialUrl(e.target.value)}
+                        placeholder="https://..."
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-xs dark:border-slate-800 dark:bg-[#0D1528]">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Live Public Web Grounding &amp; Citations
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCompetitorUseGrounding((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${
+                        competitorUseGrounding
+                          ? 'bg-cyan-600 text-white dark:bg-cyan-500 dark:text-slate-950'
+                          : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      <Globe className="h-3 w-3" />
+                      <span>{competitorUseGrounding ? 'On' : 'Off'}</span>
+                    </button>
                   </div>
 
                   <div>
@@ -2145,7 +2527,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                       Observed {focusedPlatform} Patterns / Notes (Optional)
                     </label>
                     <textarea
-                      rows={4}
+                      rows={3}
                       value={competitorNotes}
                       onChange={(e) => setCompetitorNotes(e.target.value)}
                       placeholder={`Posting frequency, top video/carousel topics, hook styles...`}
@@ -2167,7 +2549,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                         </span>
                         <input
                           type="file"
-                          accept=".csv,.tsv,.txt"
+                          accept={CSV_FILE_ACCEPT}
                           onChange={async (e) => {
                             const file = e.target.files?.[0];
                             if (!file) return;
@@ -2227,13 +2609,72 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                 </form>
 
                 <div className="space-y-4 lg:col-span-7">
+                  {platformCompetitorRecords.length >= 2 && (
+                    <div className="overflow-hidden rounded-xl border border-violet-500/30 bg-white/85 backdrop-blur-xl dark:border-violet-400/25 dark:bg-[#0A101F]/85">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+                        <div>
+                          <h4 className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {focusedPlatform} Side-by-Side Competitor Positioning Matrix ({Math.min(platformCompetitorRecords.length, 4)} compared)
+                          </h4>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Private analytics (follower counts, engagement rates, revenue) are never fabricated without uploaded CSV records.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="border-b border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-800 dark:bg-[#060A15] dark:text-slate-400">
+                            <tr>
+                              <th className="px-3 py-2 font-medium">Competitor</th>
+                              <th className="px-3 py-2 font-medium">Positioning</th>
+                              <th className="px-3 py-2 font-medium">Primary Formats</th>
+                              <th className="px-3 py-2 font-medium">Top Creative Gap</th>
+                              <th className="px-3 py-2 font-medium whitespace-nowrap">Observed Date / Citations</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                            {platformCompetitorRecords.slice(0, 4).map((rec) => (
+                              <tr key={rec.id} className="align-top">
+                                <td className="px-3 py-2.5 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                                  {rec.result.competitorName}
+                                </td>
+                                <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300 max-w-[200px]">
+                                  {rec.result.positioningSummary}
+                                </td>
+                                <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300">
+                                  {(rec.result.contentFormatsUsed || [])
+                                    .slice(0, 2)
+                                    .map((f) => f.format)
+                                    .join(', ') || '—'}
+                                </td>
+                                <td className="px-3 py-2.5 text-teal-700 dark:text-teal-300 max-w-[180px]">
+                                  {rec.result.gapsAndOpportunities?.[0] || '—'}
+                                </td>
+                                <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                  <p className="font-mono text-[10px]">
+                                    {(rec.result.retrievedAt || rec.createdAt).slice(0, 10)}
+                                  </p>
+                                  <p className="text-[10px] text-cyan-700 dark:text-cyan-300">
+                                    {rec.result.sources?.length
+                                      ? `${rec.result.sources.length} source${rec.result.sources.length === 1 ? '' : 's'}`
+                                      : 'Notes/AI'}
+                                  </p>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   {platformCompetitorRecords.length === 0 ? (
                     <div className="rounded-xl border border-slate-200/90 bg-white/85 backdrop-blur-xl p-10 text-center dark:border-slate-800/90 dark:bg-[#0A101F]/85">
                       <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
                         No {focusedPlatform} competitor audits yet
                       </h4>
                       <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                        Enter a competitor handle or upload a competitor CSV on the left to evaluate their {focusedPlatform} formats, cadence, and differentiation gaps.
+                        Enter a competitor handle, website, or social URL on the left to evaluate their {focusedPlatform} formats, cadence, and differentiation gaps.
                       </p>
                     </div>
                   ) : (
@@ -2251,6 +2692,9 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                       const playbook = Array.isArray(c.differentiationPlaybook)
                         ? c.differentiationPlaybook
                         : [];
+                      const citedSources = Array.isArray(c.sources) ? c.sources : [];
+                      const siteHref = c.websiteUrl || rec.websiteUrl;
+                      const socialHref = c.socialProfileUrl || rec.socialProfileUrl;
 
                       return (
                         <div
@@ -2259,13 +2703,45 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                         >
                           <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 pb-3 dark:border-slate-800">
                             <div>
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
-                                <PlatformIcon platform={c.platform} size={13} />
-                                <span>{c.platform} Competitor Audit</span>
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-700 dark:text-cyan-300">
+                                  <PlatformIcon platform={c.platform} size={13} />
+                                  <span>{c.platform} Competitor Audit</span>
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  Observed {(c.retrievedAt || rec.createdAt).slice(0, 10)}
+                                </span>
+                              </div>
                               <h4 className="mt-0.5 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
                                 {c.competitorName}
                               </h4>
+                              {(siteHref || socialHref) && (
+                                <div className="mt-1.5 flex flex-wrap items-center gap-3 text-[11px]">
+                                  {siteHref && (
+                                    <a
+                                      href={siteHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-cyan-700 hover:underline dark:text-cyan-300"
+                                    >
+                                      <Globe className="h-3 w-3" />
+                                      <span>Website</span>
+                                      <ExternalLink className="h-2.5 w-2.5" />
+                                    </a>
+                                  )}
+                                  {socialHref && (
+                                    <a
+                                      href={socialHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-cyan-700 hover:underline dark:text-cyan-300"
+                                    >
+                                      <span>{c.platform} Profile</span>
+                                      <ExternalLink className="h-2.5 w-2.5" />
+                                    </a>
+                                  )}
+                                </div>
+                              )}
                             </div>
                             <button
                               type="button"
@@ -2285,6 +2761,35 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                             <div className="rounded-lg border border-amber-500/25 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-400/25 dark:bg-amber-950/25 dark:text-amber-200">
                               <span className="font-semibold">Observed vs Estimated: </span>
                               {c.observedVsEstimatedNote}
+                            </div>
+                          )}
+
+                          {citedSources.length > 0 && (
+                            <div className="rounded-lg border border-slate-200/80 bg-slate-50/75 p-3 text-xs dark:border-slate-800 dark:bg-[#0D1528]">
+                              <p className="font-semibold text-slate-800 dark:text-slate-200">
+                                Public Sources &amp; Citations
+                              </p>
+                              <div className="mt-1.5 flex flex-wrap gap-2">
+                                {citedSources.map((src, sIdx) => (
+                                  <a
+                                    key={`${src.uri}-${sIdx}`}
+                                    href={src.uri}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-cyan-700 hover:border-cyan-500/50 dark:border-slate-700 dark:bg-[#060A15] dark:text-cyan-300"
+                                  >
+                                    <span className="max-w-[200px] truncate">
+                                      {src.title || src.domain || src.uri}
+                                    </span>
+                                    {src.publishedDate && (
+                                      <span className="text-[10px] text-slate-400">
+                                        ({src.publishedDate})
+                                      </span>
+                                    )}
+                                    <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                                  </a>
+                                ))}
+                              </div>
                             </div>
                           )}
 
