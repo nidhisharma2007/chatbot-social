@@ -731,11 +731,6 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     return null;
   }, [providers, aiConfig, connectedGeminiConfig]);
 
-  const hasAnyConnectedProvider = useMemo(
-    () => providers.some((p) => p.status === 'connected' && (!p.requiresKey || p.keyConfigured)),
-    [providers]
-  );
-
   const isGeminiActive =
     aiConfig.providerId === 'gemini_default' ||
     aiConfig.providerId === 'gemini_custom' ||
@@ -1251,9 +1246,7 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
           }
           const reason = typeof payload.reason === 'string' ? payload.reason : 'temporary issue';
           if (actualProvider === 'local_rules' || actualModel === 'bloom-rule-nodes') {
-            setFallbackNotice(
-              'Running on Local Rule Nodes while Default Gemini key is unavailable. Switch or add a live API key anytime in AI Providers.'
-            );
+            setFallbackNotice('');
           } else {
             setFallbackNotice(
               `Auto-switched to ${resolveModelLabel(actualProvider, actualModel)} (${reason})`
@@ -1700,7 +1693,7 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
             <span className="font-semibold text-slate-700 dark:text-slate-300">Model:</span>{' '}
             {activeProviderSummary?.id === 'gemini_default' &&
             activeProviderSummary?.status === 'unavailable'
-              ? 'Local Rule Nodes (Default Gemini unavailable)'
+              ? 'Local Rule Nodes'
               : resolveModelLabel(aiConfig.providerId, aiConfig.modelId)}
           </span>
         </div>
@@ -1972,20 +1965,6 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
       {/* Multimodal Composer */}
       <div className="border-t border-slate-200/80 bg-white/85 backdrop-blur-xl px-4 py-3.5 sm:px-6 dark:border-slate-800/80 dark:bg-[#080D1A]/85">
         <div className="mx-auto max-w-5xl">
-          {providers.length > 0 && !hasAnyConnectedProvider && (
-            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300/80 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200">
-              <span>
-                No AI provider is connected yet. Connect a free or custom API key (or configure <code className="font-mono">GEMINI_API_KEY</code> on the server) to enable chat responses.
-              </span>
-              <button
-                type="button"
-                onClick={onOpenProviders}
-                className="rounded-md bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-500"
-              >
-                Open AI Providers
-              </button>
-            </div>
-          )}
 
           {useSearchGrounding && !isGeminiActive && (
             <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-violet-300/80 bg-violet-50/90 px-3 py-2 text-xs text-violet-900 dark:border-violet-500/35 dark:bg-violet-950/35 dark:text-violet-200">
