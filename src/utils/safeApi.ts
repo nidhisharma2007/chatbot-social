@@ -3,15 +3,33 @@ import { FallbackCandidate } from '../types/bloom';
 export class SafeApiError extends Error {
   status: number;
   code?: string;
+  retryAfterSec?: number;
+  attemptedModels?: string[];
+  canRetry: boolean;
   fallbackCandidates: FallbackCandidate[];
 
   constructor(
     message: string,
-    opts: { status?: number; code?: string; fallbackCandidates?: FallbackCandidate[] } = {}
+    opts: {
+      status?: number;
+      code?: string;
+      retryAfterSec?: number;
+      attemptedModels?: string[];
+      canRetry?: boolean;
+      fallbackCandidates?: FallbackCandidate[];
+    } = {}
   ) {
     super(message);
     this.status = opts.status ?? 500;
     this.code = opts.code;
+    this.retryAfterSec = opts.retryAfterSec;
+    this.attemptedModels = opts.attemptedModels;
+    this.canRetry =
+      typeof opts.canRetry === 'boolean'
+        ? opts.canRetry
+        : opts.code !== 'AUTH_INVALID' &&
+          opts.code !== 'QUOTA_EXHAUSTED' &&
+          opts.code !== 'NOT_CONFIGURED';
     this.fallbackCandidates = Array.isArray(opts.fallbackCandidates) ? opts.fallbackCandidates : [];
   }
 }
@@ -59,6 +77,11 @@ export async function readResponseError(
     return new SafeApiError(errMsg, {
       status: res.status,
       code: typeof parsed.data.code === 'string' ? parsed.data.code : undefined,
+      retryAfterSec: typeof parsed.data.retryAfterSec === 'number' ? parsed.data.retryAfterSec : undefined,
+      attemptedModels: Array.isArray(parsed.data.attemptedModels)
+        ? (parsed.data.attemptedModels as string[])
+        : undefined,
+      canRetry: typeof parsed.data.canRetry === 'boolean' ? parsed.data.canRetry : undefined,
       fallbackCandidates: Array.isArray(parsed.data.fallbackCandidates)
         ? (parsed.data.fallbackCandidates as FallbackCandidate[])
         : [],
@@ -85,9 +108,17 @@ export async function safeFetchJson<T = Record<string, unknown>>(
 ): Promise<T> {
   const res = await fetch(input, init);
   const rawText = await res.text();
-  const parsed = safeJsonParse<T & { error?: unknown; message?: unknown; code?: unknown; fallbackCandidates?: unknown }>(
-    rawText
-  );
+  const parsed = safeJsonParse<
+    T & {
+      error?: unknown;
+      message?: unknown;
+      code?: unknown;
+      retryAfterSec?: unknown;
+      attemptedModels?: unknown;
+      canRetry?: unknown;
+      fallbackCandidates?: unknown;
+    }
+  >(rawText);
 
   if (!res.ok) {
     if (parsed.ok && parsed.data && typeof parsed.data === 'object' && !Array.isArray(parsed.data)) {
@@ -100,6 +131,11 @@ export async function safeFetchJson<T = Record<string, unknown>>(
       throw new SafeApiError(msg, {
         status: res.status,
         code: typeof parsed.data.code === 'string' ? parsed.data.code : undefined,
+        retryAfterSec: typeof parsed.data.retryAfterSec === 'number' ? parsed.data.retryAfterSec : undefined,
+        attemptedModels: Array.isArray(parsed.data.attemptedModels)
+          ? (parsed.data.attemptedModels as string[])
+          : undefined,
+        canRetry: typeof parsed.data.canRetry === 'boolean' ? parsed.data.canRetry : undefined,
         fallbackCandidates: Array.isArray(parsed.data.fallbackCandidates)
           ? (parsed.data.fallbackCandidates as FallbackCandidate[])
           : [],

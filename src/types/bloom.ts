@@ -82,6 +82,41 @@ export interface GroundingSource {
   snippet?: string;
 }
 
+export interface InspectedLinkSummary {
+  url: string;
+  finalUrl: string;
+  domain: string;
+  platform: string;
+  status: 'extracted' | 'partial' | 'blocked' | 'unreachable';
+  title?: string;
+  description?: string;
+  author?: string;
+  authorUrl?: string;
+  siteName?: string;
+  thumbnailUrl?: string;
+  publishedAt?: string;
+  keywords?: string[];
+  headings?: string[];
+  contentSnippet?: string;
+  publicStatsNote?: string;
+  extractedVia: 'oembed+html' | 'oembed' | 'html' | 'none';
+  notice: string;
+  fetchedAt: string;
+}
+
+export type AspectRatioChoice = '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
+export type VisualAssetLabel =
+  | 'AI-generated image'
+  | 'Editable HTML/CSS preview'
+  | 'SVG-generated design'
+  | 'Text-only creative concept';
+export type VisualRenderMode =
+  | 'ai_image'
+  | 'html_css_preview'
+  | 'svg_design'
+  | 'data_driven'
+  | 'text_concept';
+
 export interface PlatformContentPack {
   platform: SocialPlatform;
   format: string;
@@ -96,7 +131,7 @@ export interface PlatformContentPack {
   visualSubtext?: string;
   visualKicker?: string;
   visualStyle?: 'editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame';
-  aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
+  aspectRatio?: AspectRatioChoice;
   imageGenerationPrompt?: string;
   compositionInstructions?: string;
   colorTypographySpec?: string;
@@ -105,10 +140,20 @@ export interface PlatformContentPack {
   generatedImageUrl?: string;
   generatedImageModel?: string;
   referenceImageUrl?: string;
-  imageGenerationStatus?: 'generated' | 'preview_only' | 'svg_design' | 'text_only' | 'unavailable';
+  productImageUrl?: string;
+  brandLogoText?: string;
+  imageGenerationStatus?:
+    | 'generated'
+    | 'preview_only'
+    | 'svg_design'
+    | 'data_driven'
+    | 'text_only'
+    | 'unavailable';
   imageUnavailableReason?: string;
   attemptedImageModels?: string[];
-  visualRenderMode?: 'ai_image' | 'html_css_preview' | 'svg_design' | 'text_concept';
+  visualGenerationLevel?: 1 | 2 | 3 | 4;
+  visualAssetLabel?: VisualAssetLabel;
+  visualRenderMode?: VisualRenderMode;
   seoKeywords: string[];
   hashtags: string[];
   postingNote: string;
@@ -119,7 +164,8 @@ export type BuiltInAiProviderId =
   | 'gemini_custom'
   | 'openrouter'
   | 'groq'
-  | 'cerebras';
+  | 'cerebras'
+  | 'local_rules';
 
 export type AiProviderId = BuiltInAiProviderId | `custom_${string}`;
 export type CustomProviderApiFormat = 'openai_compatible' | 'gemini';
@@ -165,6 +211,10 @@ export interface AiSelectionConfig {
   providerId: AiProviderId;
   modelId: string;
   fallbackMode: FallbackMode;
+  visionProviderId?: AiProviderId;
+  visionModelId?: string;
+  imageProviderId?: AiProviderId;
+  imageModelId?: string;
 }
 
 export interface FallbackCandidate {
@@ -173,6 +223,7 @@ export interface FallbackCandidate {
   modelId: string;
   modelName: string;
   tier: ModelTier;
+  capability?: 'text' | 'vision' | 'image';
 }
 
 export interface ChatMessage {
@@ -190,6 +241,7 @@ export interface ChatMessage {
     previewUrl?: string;
   }[];
   sources?: GroundingSource[];
+  inspectedLinks?: InspectedLinkSummary[];
   postCards?: PlatformContentPack[];
   timestamp: string;
 }
@@ -262,6 +314,7 @@ export interface VisualAuditResult {
     visualStorytelling: string;
     editingNotes: string;
   };
+  inspectedLink?: InspectedLinkSummary;
 }
 
 export interface VisualAuditRecord {
@@ -425,6 +478,7 @@ export type DatasetPlatformConfidence =
 export interface DatasetQualityReport {
   rawRowCount: number;
   cleanRowCount: number;
+  excludedRowsCount?: number;
   duplicatesRemoved: number;
   repeatedHeadersRemoved: number;
   summaryRowsRemoved: number;
@@ -437,6 +491,7 @@ export interface DatasetQualityReport {
   anomalousMetricRowsCount: number;
   missingByField: Record<string, number>;
   qualityScore: number;
+  qualityScoreFormula?: string;
   issues: string[];
 }
 
@@ -477,6 +532,11 @@ export interface AnalyticsSummary {
   topFormat: string;
   bestPostTitle: string;
   weakPostTitle: string;
+  reachPostCount?: number;
+  viewsPostCount?: number;
+  impressionsPostCount?: number;
+  hasMixedExposureMetrics?: boolean;
+  exposureCompatibilityWarning?: string;
 }
 
 export interface BreakdownMetric {
@@ -541,6 +601,7 @@ export interface PostDeepDiveResult {
     seoKeywordsOrTags?: string[];
     formatRecommendation: string;
   };
+  inspectedLink?: InspectedLinkSummary;
 }
 
 export interface PostDeepDiveRecord {
@@ -581,6 +642,7 @@ export interface PlatformCompetitorResult {
   topPerformingAngles: string[];
   gapsAndOpportunities: string[];
   differentiationPlaybook: string[];
+  inspectedLinks?: InspectedLinkSummary[];
 }
 
 export interface PlatformCompetitorRecord {
@@ -650,6 +712,10 @@ export interface CsvAiConversationItem {
   modelLabel?: string;
   response?: CsvAiPromptResponse;
   error?: string;
+  errorCode?: string;
+  retryAfterSec?: number;
+  attemptedModels?: string[];
+  canRetry?: boolean;
   fallbackCandidates?: FallbackCandidate[];
 }
 

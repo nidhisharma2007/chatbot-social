@@ -28,7 +28,8 @@ import {
 } from '../types/bloom';
 import { BloomCore } from './BloomCore';
 import { PlatformIcon } from './PlatformIcon';
-import { safeFetchJson } from '../utils/safeApi';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
+import { SafeApiError, safeFetchJson } from '../utils/safeApi';
 import {
   buildCsvPromptContext,
   mergeAnalyticsDatasets,
@@ -41,6 +42,8 @@ interface CalendarViewProps {
   brand: BrandProfile | null;
   scopeId: string;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenProviders?: () => void;
   calendars: CalendarPlan[];
   reports?: AnalyticsReport[];
   prefillFocus?: string;
@@ -74,6 +77,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   brand,
   scopeId,
   aiConfig,
+  onUpdateAiConfig,
+  onOpenProviders,
   calendars,
   reports = [],
   prefillFocus,
@@ -116,6 +121,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [platformFilter, setPlatformFilter] = useState<string>('All');
   const [isGenerating, setIsGenerating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [calendarError, setCalendarError] = useState<SafeApiError | null>(null);
   const [selectedCsvReportId, setSelectedCsvReportId] = useState<string>(reports[0]?.id || '');
   const [uploadedCampaignCsv, setUploadedCampaignCsv] = useState<{
     fileName: string;
@@ -152,11 +158,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     );
   };
 
-  const handleGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runCalendarGeneration = async (configOverride?: AiSelectionConfig) => {
     if (!campaignFocus.trim() || isGenerating) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsGenerating(true);
     setErrorMsg('');
+    setCalendarError(null);
 
     const parsedGoals = performanceGoalsText
       .split(',')
@@ -208,7 +215,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     },
                   })
                 : null,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Calendar generation failed.'
@@ -287,10 +294,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       setPlatformFilter('All');
       setInspectedItem(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate calendar.');
+      if (err instanceof SafeApiError) {
+        setCalendarError(err);
+        setErrorMsg(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to generate calendar.';
+        setCalendarError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setErrorMsg(msg);
+      }
     } finally {
       setIsGenerating(false);
     }
+  };
+
+  const handleGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runCalendarGeneration();
   };
 
   const updateItemStatus = (itemId: string, status: CalendarItemStatus) => {
@@ -758,13 +777,35 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
         </div>
 
-        {errorMsg && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
-          >
-            {errorMsg}
-          </div>
+        {(calendarError || errorMsg) && (
+          <ResilientErrorBanner
+            message={calendarError?.message || errorMsg}
+            code={calendarError?.code}
+            retryAfterSec={calendarError?.retryAfterSec}
+            attemptedModels={calendarError?.attemptedModels}
+            fallbackCandidates={calendarError?.fallbackCandidates}
+            canRetry={calendarError?.canRetry ?? true}
+            aiConfig={aiConfig}
+            onRetry={campaignFocus.trim() ? () => runCalendarGeneration() : undefined}
+            onSelectFallback={
+              onUpdateAiConfig && campaignFocus.trim()
+                ? (cand) => {
+                    const nextCfg: AiSelectionConfig = {
+                      providerId: cand.providerId,
+                      modelId: cand.modelId,
+                      fallbackMode: aiConfig?.fallbackMode || 'ask',
+                      visionProviderId: aiConfig?.visionProviderId,
+                      visionModelId: aiConfig?.visionModelId,
+                      imageProviderId: aiConfig?.imageProviderId,
+                      imageModelId: aiConfig?.imageModelId,
+                    };
+                    onUpdateAiConfig(nextCfg);
+                    runCalendarGeneration(nextCfg);
+                  }
+                : undefined
+            }
+            onOpenAiSettings={onOpenProviders}
+          />
         )}
 
         <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-slate-800 dark:bg-[#0D1528]/70">
@@ -871,6 +912,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             brand={brand}
             analysisMode="cross"
             aiConfig={aiConfig}
+            onUpdateAiConfig={onUpdateAiConfig}
+            onOpenAiSettings={onOpenProviders}
             extraContext={{
               goal,
               campaignFocus,

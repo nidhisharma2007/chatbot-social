@@ -492,6 +492,9 @@ function normalizeDataQuality(raw: unknown): DatasetQualityReport | undefined {
   return {
     rawRowCount: asNumber(raw.rawRowCount, 0),
     cleanRowCount: asNumber(raw.cleanRowCount, 0),
+    ...(typeof raw.excludedRowsCount === 'number' && Number.isFinite(raw.excludedRowsCount)
+      ? { excludedRowsCount: raw.excludedRowsCount }
+      : {}),
     duplicatesRemoved: asNumber(raw.duplicatesRemoved, 0),
     repeatedHeadersRemoved: asNumber(raw.repeatedHeadersRemoved, 0),
     summaryRowsRemoved: asNumber(raw.summaryRowsRemoved, 0),
@@ -504,6 +507,9 @@ function normalizeDataQuality(raw: unknown): DatasetQualityReport | undefined {
     anomalousMetricRowsCount: asNumber(raw.anomalousMetricRowsCount, 0),
     missingByField,
     qualityScore: asNumber(raw.qualityScore, 100),
+    ...(typeof raw.qualityScoreFormula === 'string' && raw.qualityScoreFormula
+      ? { qualityScoreFormula: raw.qualityScoreFormula }
+      : {}),
     issues: asStringArray(raw.issues),
   };
 }
@@ -597,6 +603,22 @@ export function loadAnalyticsReports(fallbackBrandId = BRANDLESS_SCOPE_ID): Anal
           topFormat: asString(rawSummary.topFormat, 'N/A'),
           bestPostTitle: asString(rawSummary.bestPostTitle, 'N/A'),
           weakPostTitle: asString(rawSummary.weakPostTitle, 'N/A'),
+          ...(typeof rawSummary.reachPostCount === 'number'
+            ? { reachPostCount: rawSummary.reachPostCount }
+            : {}),
+          ...(typeof rawSummary.viewsPostCount === 'number'
+            ? { viewsPostCount: rawSummary.viewsPostCount }
+            : {}),
+          ...(typeof rawSummary.impressionsPostCount === 'number'
+            ? { impressionsPostCount: rawSummary.impressionsPostCount }
+            : {}),
+          ...(typeof rawSummary.hasMixedExposureMetrics === 'boolean'
+            ? { hasMixedExposureMetrics: rawSummary.hasMixedExposureMetrics }
+            : {}),
+          ...(typeof rawSummary.exposureCompatibilityWarning === 'string' &&
+          rawSummary.exposureCompatibilityWarning
+            ? { exposureCompatibilityWarning: rawSummary.exposureCompatibilityWarning }
+            : {}),
         },
         platformBreakdown: Array.isArray(r.platformBreakdown)
           ? (r.platformBreakdown as AnalyticsReport['platformBreakdown'])
@@ -711,13 +733,47 @@ export function loadStudioDrafts(fallbackBrandId = BRANDLESS_SCOPE_ID): StudioDr
               ...(typeof p.generatedImageModel === 'string'
                 ? { generatedImageModel: p.generatedImageModel }
                 : {}),
+              ...(typeof p.referenceImageUrl === 'string'
+                ? { referenceImageUrl: p.referenceImageUrl }
+                : {}),
+              ...(typeof p.productImageUrl === 'string'
+                ? { productImageUrl: p.productImageUrl }
+                : {}),
+              ...(typeof p.brandLogoText === 'string'
+                ? { brandLogoText: p.brandLogoText }
+                : {}),
+              ...(p.visualGenerationLevel === 1 ||
+              p.visualGenerationLevel === 2 ||
+              p.visualGenerationLevel === 3 ||
+              p.visualGenerationLevel === 4
+                ? { visualGenerationLevel: p.visualGenerationLevel }
+                : {}),
+              ...(p.visualAssetLabel === 'AI-generated image' ||
+              p.visualAssetLabel === 'Editable HTML/CSS preview' ||
+              p.visualAssetLabel === 'SVG-generated design' ||
+              p.visualAssetLabel === 'Text-only creative concept'
+                ? { visualAssetLabel: p.visualAssetLabel }
+                : {}),
+              ...(p.visualRenderMode === 'ai_image' ||
+              p.visualRenderMode === 'html_css_preview' ||
+              p.visualRenderMode === 'svg_design' ||
+              p.visualRenderMode === 'data_driven' ||
+              p.visualRenderMode === 'text_concept'
+                ? { visualRenderMode: p.visualRenderMode }
+                : {}),
               ...(p.imageGenerationStatus === 'generated' ||
               p.imageGenerationStatus === 'preview_only' ||
+              p.imageGenerationStatus === 'svg_design' ||
+              p.imageGenerationStatus === 'data_driven' ||
+              p.imageGenerationStatus === 'text_only' ||
               p.imageGenerationStatus === 'unavailable'
                 ? { imageGenerationStatus: p.imageGenerationStatus }
                 : {}),
               ...(typeof p.imageUnavailableReason === 'string'
                 ? { imageUnavailableReason: p.imageUnavailableReason }
+                : {}),
+              ...(Array.isArray(p.attemptedImageModels)
+                ? { attemptedImageModels: asStringArray(p.attemptedImageModels) }
                 : {}),
               seoKeywords: asStringArray(p.seoKeywords),
               hashtags: asStringArray(p.hashtags),
@@ -922,6 +978,18 @@ export function loadAiConfig(): AiSelectionConfig {
       stored.fallbackMode === 'ask'
         ? stored.fallbackMode
         : DEFAULT_AI_CONFIG.fallbackMode,
+    ...(typeof stored.visionProviderId === 'string' && stored.visionProviderId
+      ? { visionProviderId: stored.visionProviderId }
+      : {}),
+    ...(typeof stored.visionModelId === 'string' && stored.visionModelId
+      ? { visionModelId: stored.visionModelId }
+      : {}),
+    ...(typeof stored.imageProviderId === 'string' && stored.imageProviderId
+      ? { imageProviderId: stored.imageProviderId }
+      : {}),
+    ...(typeof stored.imageModelId === 'string' && stored.imageModelId
+      ? { imageModelId: stored.imageModelId }
+      : {}),
   };
 }
 

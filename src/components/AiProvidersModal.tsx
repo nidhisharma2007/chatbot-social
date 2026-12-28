@@ -205,6 +205,36 @@ export const AiProvidersModal: React.FC<AiProvidersModalProps> = ({
     [activeProvider, aiConfig.modelId]
   );
 
+  const visionModelOptions = useMemo(() => {
+    const out: { value: string; label: string }[] = [];
+    for (const p of providers) {
+      for (const m of p.models) {
+        if (m.supportsVision) {
+          out.push({
+            value: `${p.id}::${m.id}`,
+            label: `${p.name} · ${m.name}${p.status === 'connected' ? '' : ' (Key needed)'}`,
+          });
+        }
+      }
+    }
+    return out;
+  }, [providers]);
+
+  const imageModelOptions = useMemo(() => {
+    const out: { value: string; label: string }[] = [];
+    for (const p of providers) {
+      for (const m of p.models) {
+        if (m.supportsImageGeneration) {
+          out.push({
+            value: `${p.id}::${m.id}`,
+            label: `${p.name} · ${m.name}${p.status === 'connected' ? '' : ' (Key needed)'}`,
+          });
+        }
+      }
+    }
+    return out;
+  }, [providers]);
+
   const getChosenModelId = (provider: ProviderSummary): string => {
     const manualDraft = (customModelDrafts[provider.id] || '').trim();
     if (manualDraft) {
@@ -572,57 +602,149 @@ export const AiProvidersModal: React.FC<AiProvidersModalProps> = ({
             {/* Scrollable Body */}
             <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
               {/* Active Routing & Fallback Controls */}
-              <div className="grid grid-cols-1 gap-4 rounded-xl border border-cyan-500/25 bg-cyan-50/50 p-4 md:grid-cols-2 dark:border-cyan-400/20 dark:bg-[#0C172B]/80">
-                <div>
-                  <p className="text-[11px] font-medium uppercase tracking-wide text-cyan-700 dark:text-cyan-300">
-                    Active Routing Target
-                  </p>
-                  <p className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {activeProvider?.name || 'Default Gemini'} ·{' '}
-                    <span className="font-mono text-xs text-cyan-700 dark:text-cyan-300">
-                      {activeModel?.name || aiConfig.modelId}
-                    </span>
-                  </p>
-                  <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                    Status:{' '}
-                    <span className="font-medium text-slate-800 dark:text-slate-200">
-                      {activeProvider?.status === 'connected'
-                        ? 'Connected'
-                        : activeProvider?.status === 'unavailable'
-                        ? 'Unavailable'
-                        : 'Key needed'}
-                    </span>
-                    {activeModel?.tier && (
-                      <> · {TIER_LABELS[activeModel.tier].label}</>
-                    )}
-                  </p>
+              <div className="space-y-4 rounded-xl border border-cyan-500/25 bg-cyan-50/50 p-4 dark:border-cyan-400/20 dark:bg-[#0C172B]/80">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div>
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-cyan-700 dark:text-cyan-300">
+                      Primary Text / Strategy Target
+                    </p>
+                    <p className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {activeProvider?.name || 'Default Gemini'} ·{' '}
+                      <span className="font-mono text-xs text-cyan-700 dark:text-cyan-300">
+                        {activeModel?.name || aiConfig.modelId}
+                      </span>
+                    </p>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                      Status:{' '}
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                        {activeProvider?.status === 'connected'
+                          ? 'Connected'
+                          : activeProvider?.id === 'gemini_default' &&
+                            activeProvider?.status === 'unavailable'
+                          ? 'Unavailable · Auto-shifted to Local Rule Nodes'
+                          : activeProvider?.status === 'unavailable'
+                          ? 'Unavailable'
+                          : 'Key needed'}
+                      </span>
+                      {activeModel?.tier && (
+                        <> · {TIER_LABELS[activeModel.tier].label}</>
+                      )}
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="fallback-mode-select"
+                      className="block text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400"
+                    >
+                      Intelligent Free Fallback Policy
+                    </label>
+                    <select
+                      id="fallback-mode-select"
+                      value={aiConfig.fallbackMode}
+                      onChange={(e) =>
+                        onUpdateConfig({
+                          ...aiConfig,
+                          fallbackMode: e.target.value as FallbackMode,
+                        })
+                      }
+                      className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#080E1C] dark:text-slate-100"
+                    >
+                      <option value="ask">Ask before switching (Recommended)</option>
+                      <option value="auto_free">Auto-fallback to configured free-tier provider</option>
+                      <option value="off">Strict (Never switch providers automatically)</option>
+                    </select>
+                    <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                      Never silently switches to a paid model or uses unconfigured keys.
+                    </p>
+                  </div>
                 </div>
 
-                <div>
-                  <label
-                    htmlFor="fallback-mode-select"
-                    className="block text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400"
-                  >
-                    Intelligent Free Fallback Policy
-                  </label>
-                  <select
-                    id="fallback-mode-select"
-                    value={aiConfig.fallbackMode}
-                    onChange={(e) =>
-                      onUpdateConfig({
-                        ...aiConfig,
-                        fallbackMode: e.target.value as FallbackMode,
-                      })
-                    }
-                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#080E1C] dark:text-slate-100"
-                  >
-                    <option value="ask">Ask before switching (Recommended)</option>
-                    <option value="auto_free">Auto-fallback to configured free-tier provider</option>
-                    <option value="off">Strict (Never switch providers automatically)</option>
-                  </select>
-                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                    Never silently switches to a paid model or uses unconfigured keys.
-                  </p>
+                {/* Separate Capability Routing: Vision & Image Generation */}
+                <div className="grid grid-cols-1 gap-3 border-t border-cyan-500/20 pt-3 md:grid-cols-2 dark:border-cyan-400/15">
+                  <div>
+                    <label
+                      htmlFor="vision-routing-select"
+                      className="block text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400"
+                    >
+                      Vision / Multimodal Override
+                    </label>
+                    <select
+                      id="vision-routing-select"
+                      value={
+                        aiConfig.visionProviderId && aiConfig.visionModelId
+                          ? `${aiConfig.visionProviderId}::${aiConfig.visionModelId}`
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) {
+                          onUpdateConfig({
+                            ...aiConfig,
+                            visionProviderId: undefined,
+                            visionModelId: undefined,
+                          });
+                          return;
+                        }
+                        const [pId, ...rest] = val.split('::');
+                        onUpdateConfig({
+                          ...aiConfig,
+                          visionProviderId: pId as AiProviderId,
+                          visionModelId: rest.join('::'),
+                        });
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#080E1C] dark:text-slate-100"
+                    >
+                      <option value="">Auto (Use primary if vision-capable, else Gemini Vision)</option>
+                      {visionModelOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="image-routing-select"
+                      className="block text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400"
+                    >
+                      Image Generation Model Override
+                    </label>
+                    <select
+                      id="image-routing-select"
+                      value={
+                        aiConfig.imageProviderId && aiConfig.imageModelId
+                          ? `${aiConfig.imageProviderId}::${aiConfig.imageModelId}`
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) {
+                          onUpdateConfig({
+                            ...aiConfig,
+                            imageProviderId: undefined,
+                            imageModelId: undefined,
+                          });
+                          return;
+                        }
+                        const [pId, ...rest] = val.split('::');
+                        onUpdateConfig({
+                          ...aiConfig,
+                          imageProviderId: pId as AiProviderId,
+                          imageModelId: rest.join('::'),
+                        });
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#080E1C] dark:text-slate-100"
+                    >
+                      <option value="">Auto (Try Gemini Image chain → Editable HTML/SVG Fallback)</option>
+                      {imageModelOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </div>
 
@@ -1103,19 +1225,27 @@ export const AiProvidersModal: React.FC<AiProvidersModalProps> = ({
                             {visibleModels.map((m) => (
                               <option key={m.id} value={m.id}>
                                 {m.name} [{TIER_LABELS[m.tier].label}]
+                                {m.supportsImageGeneration ? ' · Image Gen' : ''}
                                 {m.speedHint === 'ultra-fast' ? ' · Ultra-Fast' : ''}
                               </option>
                             ))}
                           </select>
 
                           {chosenModelObj && (
-                            <span
-                              className={`inline-flex shrink-0 items-center rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
-                                TIER_LABELS[chosenModelObj.tier].className
-                              }`}
-                            >
-                              {TIER_LABELS[chosenModelObj.tier].label}
-                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {chosenModelObj.supportsImageGeneration && (
+                                <span className="inline-flex items-center rounded-md border border-violet-500/35 bg-violet-500/12 px-2 py-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                                  Image Gen
+                                </span>
+                              )}
+                              <span
+                                className={`inline-flex items-center rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap ${
+                                  TIER_LABELS[chosenModelObj.tier].className
+                                }`}
+                              >
+                                {TIER_LABELS[chosenModelObj.tier].label}
+                              </span>
+                            </div>
                           )}
                         </div>
 
@@ -1146,7 +1276,11 @@ export const AiProvidersModal: React.FC<AiProvidersModalProps> = ({
                           <p className="text-[11px] text-slate-500 dark:text-slate-400">
                             {chosenModelObj.note || 'Available model'}
                             {' · '}
-                            {chosenModelObj.supportsVision ? 'Vision + Text' : 'Text & Structured JSON'}
+                            {chosenModelObj.supportsImageGeneration
+                              ? 'Image Generation'
+                              : chosenModelObj.supportsVision
+                              ? 'Vision + Text'
+                              : 'Text & Structured JSON'}
                             {chosenModelObj.contextLength
                               ? ` · ${Math.round(chosenModelObj.contextLength / 1000)}k context`
                               : ''}

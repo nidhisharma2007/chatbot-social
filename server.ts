@@ -31,6 +31,7 @@ import {
 import {
   AiProviderError,
   type AiSelectionConfig,
+  doesSelectionSupportVision,
   executeStreamingChat,
   executeStructuredGeneration,
   type FallbackMode,
@@ -41,9 +42,32 @@ import {
   generateCreativeImage,
   getAllProvidersSummary,
   getFreeFallbackCandidates,
+  isDefaultGeminiKnownInvalid,
   testCustomEndpointConfig,
   testProviderConnection,
 } from './server/aiProviders.ts';
+import {
+  extractUrlsFromText,
+  fetchSafeImageAsAttachment,
+  formatExtractedLinksForPrompt,
+  inspectMultipleUrls,
+  inspectPublicUrl,
+  type ExtractedLinkData,
+} from './server/linkAnalyzer.ts';
+import {
+  buildLocalAnalyticsInsights,
+  buildLocalCalendarResult,
+  buildLocalChatReply,
+  buildLocalCompetitorIntel,
+  buildLocalCsvPromptResult,
+  buildLocalPlatformPlaybook,
+  buildLocalPostDeepDive,
+  buildLocalQuickPostsResult,
+  buildLocalStudioResult,
+  buildLocalVisualAudit,
+  LOCAL_RULES_MODEL_ID,
+  LOCAL_RULES_PROVIDER_ID,
+} from './server/localRuleEngine.ts';
 import {
   validateAnalyticsInsightsResult,
   validateCalendarResult,
@@ -57,13 +81,35 @@ import {
   verifyCsvPromptResponseAgainstContext,
 } from './server/bloomSchemas.ts';
 
+import http from 'http';
+
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveServerPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  if (process.env.NODE_ENV !== 'production') {
+    // In dev environments, PORT=8080 may be inherited from container defaults while proxy targets 3000
+    return Number.isFinite(envPort) && envPort > 0 && envPort !== 8080 ? envPort : 3000;
+  }
+  return Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
+}
+
 const app = express();
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = resolveServerPort();
 
 app.use(express.json({ limit: '50mb', strict: false }));
 
@@ -136,7 +182,41 @@ function resolveSelection(raw?: Partial<AiSelectionConfig> | null): AiSelectionC
       ? raw.fallbackMode
       : 'ask';
 
-  return { providerId, modelId, fallbackMode };
+  const visionProviderId = isValidProviderSelection(raw?.visionProviderId)
+    ? raw.visionProviderId
+    : undefined;
+  const visionModelId =
+    typeof raw?.visionModelId === 'string' && raw.visionModelId.trim()
+      ? raw.visionModelId.trim()
+      : undefined;
+
+  const imageProviderId = isValidProviderSelection(raw?.imageProviderId)
+    ? raw.imageProviderId
+    : undefined;
+  const imageModelId =
+    typeof raw?.imageModelId === 'string' && raw.imageModelId.trim()
+      ? raw.imageModelId.trim()
+      : undefined;
+
+  return {
+    providerId,
+    modelId,
+    fallbackMode,
+    ...(visionProviderId ? { visionProviderId } : {}),
+    ...(visionModelId ? { visionModelId } : {}),
+    ...(imageProviderId ? { imageProviderId } : {}),
+    ...(imageModelId ? { imageModelId } : {}),
+  };
+}
+
+function attachRequestAbort(res: Response): AbortController {
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      controller.abort(new Error('Client closed connection'));
+    }
+  });
+  return controller;
 }
 
 function sendAiJsonError(
@@ -145,6 +225,9 @@ function sendAiJsonError(
   selection: AiSelectionConfig,
   requireVision = false
 ) {
+  if (res.writableEnded || res.headersSent) {
+    return;
+  }
   const safeMessage = redactSecrets(
     err instanceof Error ? err.message : 'Unexpected server error calling AI provider.'
   );
@@ -152,17 +235,121 @@ function sendAiJsonError(
 
   const statusCode = err instanceof AiProviderError ? err.statusCode : 500;
   const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
+  const retryAfterSec =
+    err instanceof AiProviderError && err.retryAfterMs && err.retryAfterMs > 0
+      ? Math.ceil(err.retryAfterMs / 1000)
+      : undefined;
+  const attemptedModels =
+    err instanceof AiProviderError && Array.isArray(err.attemptedModels)
+      ? err.attemptedModels
+      : undefined;
+
+  const effectiveProvider =
+    requireVision && selection.visionProviderId ? selection.visionProviderId : selection.providerId;
+  const effectiveModel =
+    requireVision && selection.visionModelId ? selection.visionModelId : selection.modelId;
+
+  const canRetry =
+    code !== 'AUTH_INVALID' && code !== 'QUOTA_EXHAUSTED' && code !== 'NOT_CONFIGURED';
+
   const fallbackCandidates =
     selection.fallbackMode !== 'off'
-      ? getFreeFallbackCandidates(selection.providerId, requireVision, false, selection.modelId)
+      ? getFreeFallbackCandidates(
+          effectiveProvider,
+          requireVision,
+          false,
+          effectiveModel,
+          false,
+          code
+        )
       : [];
 
   return res.status(statusCode).json({
     error: safeMessage,
     code,
+    canRetry,
+    ...(retryAfterSec ? { retryAfterSec } : {}),
+    ...(attemptedModels ? { attemptedModels } : {}),
     canFallback: fallbackCandidates.length > 0,
     fallbackCandidates,
   });
+}
+
+function shouldFastShiftToLocalRules(
+  selection: AiSelectionConfig,
+  hasImages = false,
+  hasBinaryNonImage = false
+): boolean {
+  if (selection.providerId !== 'gemini_default' || !isDefaultGeminiKnownInvalid()) {
+    return false;
+  }
+  if (selection.fallbackMode === 'auto_free') {
+    const altCandidates = getFreeFallbackCandidates(
+      'gemini_default',
+      hasImages,
+      hasBinaryNonImage,
+      selection.modelId,
+      false,
+      'AUTH_INVALID'
+    );
+    if (altCandidates.length > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function shouldCatchShiftToLocalRules(
+  err: unknown,
+  selection: AiSelectionConfig,
+  aborted: boolean
+): boolean {
+  if (aborted) return false;
+  if (err instanceof AiProviderError && err.statusCode === 499) return false;
+  if (selection.providerId === 'gemini_default') return true;
+  if (err instanceof AiProviderError) {
+    return [
+      'AUTH_INVALID',
+      'NOT_CONFIGURED',
+      'QUOTA_EXHAUSTED',
+      'UNAVAILABLE',
+      'RATE_LIMIT',
+      'TIMEOUT',
+    ].includes(err.code);
+  }
+  return false;
+}
+
+function buildLocalRuleMeta(selection: AiSelectionConfig, reason: string) {
+  return {
+    providerId: LOCAL_RULES_PROVIDER_ID,
+    modelId: LOCAL_RULES_MODEL_ID,
+    usedFallback: {
+      fromProvider: selection.providerId,
+      fromModel: selection.modelId,
+      toProvider: LOCAL_RULES_PROVIDER_ID,
+      toModel: LOCAL_RULES_MODEL_ID,
+      reason,
+    },
+  };
+}
+
+function describeLocalRuleReason(err: unknown): string {
+  if (err instanceof AiProviderError) {
+    if (err.code === 'AUTH_INVALID' || err.code === 'NOT_CONFIGURED') {
+      return 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    }
+    if (err.code === 'QUOTA_EXHAUSTED' || err.code === 'RATE_LIMIT') {
+      return 'AI provider quota/rate limit reached — shifted to Local Rule Nodes';
+    }
+    if (err.code === 'TIMEOUT') {
+      return 'AI provider timed out — shifted to Local Rule Nodes';
+    }
+    if (err.code === 'UNAVAILABLE') {
+      return 'AI provider temporarily unavailable — shifted to Local Rule Nodes';
+    }
+  }
+  return 'Default Gemini key unavailable — shifted to Local Rule Nodes';
 }
 
 function getRequestReferer(req: Request): string | undefined {
@@ -454,6 +641,35 @@ app.delete('/api/bloom/providers/key/:providerId', (req: Request, res: Response)
 });
 
 // ---------------------------------------------------------------------------
+// 0b. Safe Platform & Public Link Inspector
+// ---------------------------------------------------------------------------
+app.post('/api/bloom/inspect-link', async (req: Request, res: Response) => {
+  const { url = '', urls = [] } = (req.body || {}) as {
+    url?: string;
+    urls?: string[];
+  };
+  const candidates = [
+    ...(typeof url === 'string' && url.trim() ? [url.trim()] : []),
+    ...(Array.isArray(urls) ? urls.filter((u): u is string => typeof u === 'string' && Boolean(u.trim())) : []),
+  ];
+  if (candidates.length === 0) {
+    return res.status(400).json({ error: 'Please provide at least one http(s) URL to inspect.' });
+  }
+  const abortController = attachRequestAbort(res);
+  try {
+    const inspected = await inspectMultipleUrls(candidates, abortController.signal);
+    return res.json({
+      link: inspected[0] || null,
+      links: inspected,
+    });
+  } catch (err) {
+    return res.status(400).json({
+      error: err instanceof Error ? err.message : 'Unable to inspect link.',
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 1. Streaming Multimodal Co-Pilot Chat (Multi-Model + Optimized Context + Fallback)
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/chat', async (req: Request, res: Response) => {
@@ -552,36 +768,126 @@ Then leave a blank line and deliver your full response.`;
       selection.providerId === 'gemini_custom' ||
       customCfg?.apiFormat === 'gemini';
 
-    const outcome = await executeStreamingChat({
-      selection,
-      systemInstruction,
-      history: messages,
-      userMessage,
-      attachments,
-      useSearchGrounding: useSearchGrounding && isGeminiProvider,
-      refererUrl: getRequestReferer(req),
-      signal: abortController.signal,
-      onStatus: (info) => {
-        writeEvent({ type: 'status', ...info });
-      },
-      onChunk: (text) => {
-        writeEvent({ type: 'chunk', text });
-      },
-      onSources: (sources) => {
-        writeEvent({ type: 'sources', sources });
-      },
-    });
+    const explicitUrls = Array.isArray(body.urls)
+      ? (body.urls as unknown[]).filter((u): u is string => typeof u === 'string' && Boolean(u.trim()))
+      : [];
+    const urlsToInspect = Array.from(
+      new Set([...explicitUrls, ...extractUrlsFromText(userMessage, 3)])
+    ).slice(0, 3);
 
-    if (outcome.usedFallback) {
-      writeEvent({ type: 'fallback', ...outcome.usedFallback });
+    let effectiveSystemInstruction = systemInstruction;
+    let effectiveAttachments = [...attachments];
+    let inspectedLinks: ExtractedLinkData[] = [];
+
+    if (urlsToInspect.length > 0) {
+      writeEvent({
+        type: 'status',
+        providerId: selection.providerId,
+        modelId: selection.modelId,
+        note: `Inspecting ${urlsToInspect.length === 1 ? 'linked URL' : `${urlsToInspect.length} linked URLs`}...`,
+      });
+      inspectedLinks = await inspectMultipleUrls(urlsToInspect, abortController.signal);
+      if (inspectedLinks.length > 0) {
+        writeEvent({ type: 'links', links: inspectedLinks });
+        effectiveSystemInstruction += formatExtractedLinksForPrompt(inspectedLinks);
+
+        // If user didn't attach files and the active model supports vision, attach up to 1 verified preview thumbnail
+        if (effectiveAttachments.length === 0 && doesSelectionSupportVision(selection)) {
+          const thumbCandidate = inspectedLinks.find((l) => Boolean(l.thumbnailUrl))?.thumbnailUrl;
+          if (thumbCandidate) {
+            const thumbAtt = await fetchSafeImageAsAttachment(thumbCandidate, abortController.signal);
+            if (thumbAtt) {
+              effectiveAttachments = [thumbAtt];
+            }
+          }
+        }
+      }
     }
-    writeEvent({
-      type: 'done',
-      providerId: outcome.providerId,
-      modelId: outcome.modelId,
-      ...(outcome.usage ? { usage: outcome.usage } : {}),
-    });
-    res.end();
+
+    const hasImages = effectiveAttachments.some((a) => a.mimeType.startsWith('image/'));
+    const hasBinaryNonImage = effectiveAttachments.some(
+      (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
+    );
+
+    const streamLocalChat = (reason: string) => {
+      writeEvent({
+        type: 'fallback',
+        fromProvider: selection.providerId,
+        fromModel: selection.modelId,
+        toProvider: LOCAL_RULES_PROVIDER_ID,
+        toModel: LOCAL_RULES_MODEL_ID,
+        reason,
+      });
+      const reply = buildLocalChatReply({
+        userMessage,
+        platforms: effectivePlatforms,
+        analysisMode,
+        focusedPlatform,
+        brand,
+        analyticsContext,
+        attachments,
+        inspectedLinks,
+        reason,
+      });
+      const chunkSize = 180;
+      for (let i = 0; i < reply.length; i += chunkSize) {
+        writeEvent({ type: 'chunk', text: reply.slice(i, i + chunkSize) });
+      }
+      writeEvent({
+        type: 'done',
+        providerId: LOCAL_RULES_PROVIDER_ID,
+        modelId: LOCAL_RULES_MODEL_ID,
+      });
+      res.end();
+    };
+
+    if (shouldFastShiftToLocalRules(selection, hasImages, hasBinaryNonImage)) {
+      streamLocalChat('Default Gemini key unavailable — shifted to Local Rule Nodes');
+      return;
+    }
+
+    try {
+      const outcome = await executeStreamingChat({
+        selection,
+        systemInstruction: effectiveSystemInstruction,
+        history: messages,
+        userMessage,
+        attachments: effectiveAttachments,
+        useSearchGrounding: useSearchGrounding && isGeminiProvider,
+        refererUrl: getRequestReferer(req),
+        signal: abortController.signal,
+        onStatus: (info) => {
+          writeEvent({ type: 'status', ...info });
+        },
+        onChunk: (text) => {
+          writeEvent({ type: 'chunk', text });
+        },
+        onSources: (sources) => {
+          writeEvent({ type: 'sources', sources });
+        },
+      });
+
+      if (outcome.usedFallback) {
+        writeEvent({ type: 'fallback', ...outcome.usedFallback });
+      }
+      writeEvent({
+        type: 'done',
+        providerId: outcome.providerId,
+        modelId: outcome.modelId,
+        ...(outcome.usage ? { usage: outcome.usage } : {}),
+      });
+      res.end();
+    } catch (chatErr) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (shouldCatchShiftToLocalRules(chatErr, selection, abortController.signal.aborted)) {
+        streamLocalChat(describeLocalRuleReason(chatErr));
+        return;
+      }
+      throw chatErr;
+    }
   } catch (err) {
     if (abortController.signal.aborted) {
       if (!res.writableEnded) res.end();
@@ -592,19 +898,48 @@ Then leave a blank line and deliver your full response.`;
       err instanceof Error ? err.message : 'Streaming failed.'
     );
     const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
+    const retryAfterSec =
+      err instanceof AiProviderError && err.retryAfterMs && err.retryAfterMs > 0
+        ? Math.ceil(err.retryAfterMs / 1000)
+        : undefined;
+    const attemptedModels =
+      err instanceof AiProviderError && Array.isArray(err.attemptedModels)
+        ? err.attemptedModels
+        : undefined;
     const hasImages = attachments.some((a) => a.mimeType.startsWith('image/'));
     const hasBinaryNonImage = attachments.some(
       (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
     );
+    const effectiveProvider =
+      (hasImages || hasBinaryNonImage) && selection.visionProviderId
+        ? selection.visionProviderId
+        : selection.providerId;
+    const effectiveModel =
+      (hasImages || hasBinaryNonImage) && selection.visionModelId
+        ? selection.visionModelId
+        : selection.modelId;
+    const canRetry =
+      code !== 'AUTH_INVALID' && code !== 'QUOTA_EXHAUSTED' && code !== 'NOT_CONFIGURED';
+
     const fallbackCandidates =
       selection.fallbackMode !== 'off'
-        ? getFreeFallbackCandidates(selection.providerId, hasImages, hasBinaryNonImage, selection.modelId)
+        ? getFreeFallbackCandidates(
+            effectiveProvider,
+            hasImages,
+            hasBinaryNonImage,
+            effectiveModel,
+            false,
+            code
+          )
         : [];
 
     writeEvent({
       type: 'error',
       error: safeMessage,
       code,
+      canRetry,
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+      ...(attemptedModels ? { attemptedModels } : {}),
       canFallback: fallbackCandidates.length > 0,
       fallbackCandidates,
     });
@@ -619,29 +954,70 @@ Then leave a blank line and deliver your full response.`;
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/visual-audit', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
+  const {
+    imageBase64,
+    mimeType = 'image/jpeg',
+    sourceUrl = '',
+    contextNotes = '',
+    targetPlatform = 'Instagram',
+    brand = null,
+  } = (req.body || {}) as {
+    imageBase64?: string;
+    mimeType?: string;
+    sourceUrl?: string;
+    contextNotes?: string;
+    targetPlatform?: string;
+    brand?: IncomingBrand | null;
+  };
+  let inspectedLink: ExtractedLinkData | null = null;
+  const abortController = attachRequestAbort(res);
   try {
-    const {
-      imageBase64,
-      mimeType = 'image/jpeg',
-      contextNotes = '',
-      targetPlatform = 'Instagram',
-      brand = null,
-    } = req.body as {
-      imageBase64?: string;
-      mimeType?: string;
-      contextNotes?: string;
-      targetPlatform?: string;
-      brand?: IncomingBrand | null;
-    };
+    let resolvedImageBase64 = imageBase64 || '';
+    let resolvedMimeType = mimeType;
 
-    if (!imageBase64) {
-      return res.status(400).json({ error: 'Please upload a creative image to run a visual audit.' });
+    if (typeof sourceUrl === 'string' && sourceUrl.trim()) {
+      inspectedLink = await inspectPublicUrl(sourceUrl.trim(), abortController.signal);
     }
 
-    const prompt = `Analyze this uploaded visual creative for ${targetPlatform}.
+    if (!resolvedImageBase64 && inspectedLink?.thumbnailUrl) {
+      const fetchedThumb = await fetchSafeImageAsAttachment(
+        inspectedLink.thumbnailUrl,
+        abortController.signal
+      );
+      if (fetchedThumb?.base64Data) {
+        resolvedImageBase64 = fetchedThumb.base64Data;
+        resolvedMimeType = fetchedThumb.mimeType;
+      }
+    }
+
+    if (!resolvedImageBase64) {
+      const linkReason = inspectedLink
+        ? `${inspectedLink.notice} Please upload a screenshot or image file directly to audit it.`
+        : 'Please upload a creative image or provide a public link with an accessible preview image to run a visual audit.';
+      return res.status(400).json({ error: linkReason, inspectedLink });
+    }
+
+    if (shouldFastShiftToLocalRules(selection, true, false)) {
+      const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+      const localData = buildLocalVisualAudit({
+        targetPlatform,
+        contextNotes,
+        brand,
+        inspectedLink,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        ...(inspectedLink ? { inspectedLink } : {}),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
+
+    const linkContextBlock = inspectedLink ? formatExtractedLinksForPrompt([inspectedLink]) : '';
+    const prompt = `Analyze this visual creative for ${targetPlatform}.
 User Context / Objective: ${contextNotes || 'General social media performance and creative effectiveness audit.'}
-${formatBrandContext(brand)}
-Examine ONLY what is visibly present in the image.
+${formatBrandContext(brand)}${linkContextBlock}
+Examine ONLY what is visibly present in the image (and any verified metadata extracted from the source link above).
 Score the 4 creative pillars on a 1–10 subjective creative scale (1 = weak, 10 = standout):
 1. thumbstop: Scroll-stop & first-frame hook power
 2. compositionHierarchy: Composition, focal point & visual hierarchy
@@ -662,7 +1038,10 @@ CRITICAL: Explicitly keep subjective creative craft scores separate from measure
       selection,
       prompt,
       refererUrl: getRequestReferer(req),
-      attachments: [{ name: 'creative', mimeType, kind: 'image', base64Data: imageBase64 }],
+      signal: abortController.signal,
+      attachments: [
+        { name: 'creative', mimeType: resolvedMimeType, kind: 'image', base64Data: resolvedImageBase64 },
+      ],
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -765,8 +1144,27 @@ CRITICAL: Explicitly keep subjective creative craft scores separate from measure
       validateAndNormalize: validateVisualAuditResult,
     });
 
-    return res.json({ ...data, _aiMeta: meta });
+    return res.json({
+      ...data,
+      ...(inspectedLink ? { inspectedLink } : {}),
+      _aiMeta: meta,
+    });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalVisualAudit({
+        targetPlatform,
+        contextNotes,
+        brand,
+        inspectedLink,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        ...(inspectedLink ? { inspectedLink } : {}),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, true);
   }
 });
@@ -805,7 +1203,7 @@ app.post('/api/bloom/studio', async (req: Request, res: Response) => {
       : 1;
   const preferredAspectRatio =
     typeof bodyObj.preferredAspectRatio === 'string' &&
-    ['1:1', '4:5', '9:16', '16:9'].includes(bodyObj.preferredAspectRatio)
+    ['1:1', '4:5', '9:16', '16:9', '2:3'].includes(bodyObj.preferredAspectRatio)
       ? bodyObj.preferredAspectRatio
       : '';
   const useWebGrounding = Boolean(bodyObj.useWebGrounding);
@@ -836,6 +1234,27 @@ app.post('/api/bloom/studio', async (req: Request, res: Response) => {
       ]
     : [];
 
+  const effectivePlatforms =
+    analysisMode === 'individual' && focusedPlatform ? [focusedPlatform] : platforms;
+  const abortController = attachRequestAbort(res);
+
+  if (shouldFastShiftToLocalRules(selection, attachments.length > 0, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalStudioResult({
+      topic,
+      deliverableType,
+      platforms: effectivePlatforms,
+      brand,
+      aspectRatioOverride: preferredAspectRatio,
+      creativeGoal: objective,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
+
   try {
     const customCfg = isCustomProviderId(selection.providerId)
       ? getCustomProvider(selection.providerId)
@@ -845,8 +1264,6 @@ app.post('/api/bloom/studio', async (req: Request, res: Response) => {
       selection.providerId === 'gemini_custom' ||
       customCfg?.apiFormat === 'gemini';
 
-    const effectivePlatforms =
-      analysisMode === 'individual' && focusedPlatform ? [focusedPlatform] : platforms;
     const scopeDirective = formatAnalysisScopeDirective(
       analysisMode,
       focusedPlatform,
@@ -882,7 +1299,7 @@ Rules:
   * compositionInstructions: exact placement of subject, headline zone, and CTA clearance
   * colorTypographySpec: explicit brand hex codes & font hierarchy suggestions
   * whyItFitsPlatform: platform-native rationale
-  * visualHeadline (max 9 words), visualSubtext (max 14 words), visualKicker (2-4 words), visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), aspectRatio (${preferredAspectRatio ? `'${preferredAspectRatio}'` : "'4:5' for Instagram, '9:16' for TikTok/Shorts/Pinterest/Snapchat, '16:9' for YouTube/LinkedIn/X, '1:1' for Facebook/Threads"}).
+  * visualHeadline (max 9 words), visualSubtext (max 14 words), visualKicker (2-4 words), visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), aspectRatio (${preferredAspectRatio ? `'${preferredAspectRatio}'` : "'4:5' for Instagram, '9:16' for TikTok/Shorts/Snapchat, '2:3' for Pinterest, '16:9' for YouTube/LinkedIn/X, '1:1' for Facebook/Threads"}).
 - Generate 5 distinct scroll-stopping hookVariations with angle & whyItWorks.
 - Generate a detailed 5-to-7 scene storyboard with exact durations, cameraAngle, movement, onScreenText, voiceover, transition, plus bRollSuggestions and editingInstructions.
 - Include seoStrategy with primaryKeywords, searchIntent, 4 titles, and metaDescription.`;
@@ -893,6 +1310,7 @@ Rules:
       attachments,
       useSearchGrounding: useWebGrounding && isGeminiProvider,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1024,6 +1442,22 @@ Rules:
       _aiMeta: meta,
     });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalStudioResult({
+        topic,
+        deliverableType,
+        platforms: effectivePlatforms,
+        brand,
+        aspectRatioOverride: preferredAspectRatio,
+        creativeGoal: objective,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, attachments.length > 0);
   }
 });
@@ -1040,7 +1474,7 @@ app.post('/api/bloom/generate-image', async (req: Request, res: Response) => {
     referenceImageMimeType = 'image/jpeg',
   } = (req.body || {}) as {
     prompt?: string;
-    aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9';
+    aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
     referenceImageBase64?: string;
     referenceImageMimeType?: string;
   };
@@ -1049,15 +1483,20 @@ app.post('/api/bloom/generate-image', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Please provide an image generation prompt.' });
   }
 
-  const safeRatio = ['1:1', '4:5', '9:16', '16:9'].includes(aspectRatio) ? aspectRatio : '1:1';
+  const abortController = attachRequestAbort(res);
+  const safeRatio = ['1:1', '4:5', '9:16', '16:9', '2:3'].includes(aspectRatio)
+    ? aspectRatio
+    : '1:1';
   const result = await generateCreativeImage({
     selection,
     prompt: prompt.trim().slice(0, 2000),
     aspectRatio: safeRatio,
     referenceImageBase64: referenceImageBase64 || undefined,
     referenceImageMimeType: referenceImageMimeType || undefined,
+    signal: abortController.signal,
   });
 
+  if (res.writableEnded) return;
   return res.json({
     ...result,
     fallbackToPreview: !result.generated,
@@ -1069,33 +1508,51 @@ app.post('/api/bloom/generate-image', async (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/quick-posts', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
+  const {
+    topic = '',
+    platforms = ['Instagram', 'LinkedIn', 'X'],
+    analysisMode = 'cross',
+    focusedPlatform = '',
+    includeVisuals = true,
+    brand = null,
+    analyticsContext = '',
+    recentMessages = [],
+  } = (req.body || {}) as {
+    topic?: string;
+    platforms?: string[];
+    analysisMode?: 'cross' | 'individual';
+    focusedPlatform?: string;
+    includeVisuals?: boolean;
+    brand?: IncomingBrand | null;
+    analyticsContext?: string;
+    recentMessages?: Array<{ role?: string; content?: string }>;
+  };
+
+  if (!topic.trim()) {
+    return res.status(400).json({ error: 'Please provide a topic for generating posts.' });
+  }
+
+  const effectivePlatforms =
+    analysisMode === 'individual' && focusedPlatform ? [focusedPlatform] : platforms;
+  const abortController = attachRequestAbort(res);
+
+  if (shouldFastShiftToLocalRules(selection, false, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalQuickPostsResult({
+      topic,
+      platforms: effectivePlatforms,
+      analysisMode,
+      focusedPlatform,
+      brand,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
+
   try {
-    const {
-      topic = '',
-      platforms = ['Instagram', 'LinkedIn', 'X'],
-      analysisMode = 'cross',
-      focusedPlatform = '',
-      includeVisuals = true,
-      brand = null,
-      analyticsContext = '',
-      recentMessages = [],
-    } = req.body as {
-      topic?: string;
-      platforms?: string[];
-      analysisMode?: 'cross' | 'individual';
-      focusedPlatform?: string;
-      includeVisuals?: boolean;
-      brand?: IncomingBrand | null;
-      analyticsContext?: string;
-      recentMessages?: Array<{ role?: string; content?: string }>;
-    };
-
-    if (!topic.trim()) {
-      return res.status(400).json({ error: 'Please provide a topic for generating posts.' });
-    }
-
-    const effectivePlatforms =
-      analysisMode === 'individual' && focusedPlatform ? [focusedPlatform] : platforms;
     const scopeDirective = formatAnalysisScopeDirective(
       analysisMode,
       focusedPlatform,
@@ -1113,20 +1570,26 @@ app.post('/api/bloom/quick-posts', async (req: Request, res: Response) => {
             .join('\n')}\n`
         : '';
 
+    const urlsInTopic = extractUrlsFromText(topic, 2);
+    const inspectedLinks =
+      urlsInTopic.length > 0 ? await inspectMultipleUrls(urlsInTopic, abortController.signal) : [];
+    const linkBlock = formatExtractedLinksForPrompt(inspectedLinks);
+
     const prompt = `Generate ready-to-publish, platform-adapted social media posts for this topic: "${topic}".
 Target Platforms: ${effectivePlatforms.join(', ')}
 Include Visual Post Graphics: ${includeVisuals ? 'Yes — design a tailored visual graphic spec for each post' : 'Only if the format needs a visual'}
 ${formatBrandContext(brand)}
-${scopeDirective}${analyticsBlock}${historyBlock}
+${scopeDirective}${analyticsBlock}${historyBlock}${linkBlock}
 Rules:
 - Adapt tone, hook, structure, caption/script length, CTA, and hashtags uniquely for [${effectivePlatforms.join(', ')}]. If locked to a single platform in Individual Mode (${effectivePlatforms.length === 1 ? effectivePlatforms[0] : ''}), create 2 distinct native format executions for that single platform (e.g., Reel + Carousel on Instagram, Long-Form + Shorts on YouTube, Thread + Single Post on X).
 - Provide a short summary overview in overviewMarkdown (2-3 crisp bullets).
-- For every item in platformPacks, provide visualHeadline (punchy 4-9 word graphic title), visualSubtext (concise supporting line), visualKicker, visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), and aspectRatio ('4:5', '9:16', '16:9', or '1:1').`;
+- For every item in platformPacks, provide visualHeadline (punchy 4-9 word graphic title), visualSubtext (concise supporting line), visualKicker, visualStyle ('editorial_photo' | 'bold_typography' | 'data_card' | 'quote_frame'), and aspectRatio ('4:5', '9:16', '2:3', '16:9', or '1:1').`;
 
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1180,6 +1643,21 @@ Rules:
 
     return res.json({ ...data, _aiMeta: meta });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalQuickPostsResult({
+        topic,
+        platforms: effectivePlatforms,
+        analysisMode,
+        focusedPlatform,
+        brand,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, false);
   }
 });
@@ -1189,33 +1667,52 @@ Rules:
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/calendar', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
+  const {
+    goal = 'Follower Growth & Engagement',
+    campaignFocus = '',
+    campaignRequirements = '',
+    durationDays = 14,
+    startDate = new Date().toISOString().slice(0, 10),
+    platforms = ['Instagram', 'LinkedIn', 'TikTok'],
+    postsPerWeek = 5,
+    brand = null,
+    csvContext = null,
+  } = (req.body || {}) as {
+    goal?: string;
+    campaignFocus?: string;
+    campaignRequirements?: string;
+    durationDays?: number;
+    startDate?: string;
+    platforms?: string[];
+    postsPerWeek?: number;
+    brand?: IncomingBrand | null;
+    csvContext?: Record<string, unknown> | null;
+  };
+
+  if (!campaignFocus.trim()) {
+    return res.status(400).json({ error: 'Please specify a campaign theme or topic focus.' });
+  }
+
+  const abortController = attachRequestAbort(res);
+  if (shouldFastShiftToLocalRules(selection, false, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalCalendarResult({
+      goal,
+      campaignFocus,
+      durationDays,
+      startDate,
+      platforms,
+      postsPerWeek,
+      brand,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
+
   try {
-    const {
-      goal = 'Follower Growth & Engagement',
-      campaignFocus = '',
-      campaignRequirements = '',
-      durationDays = 14,
-      startDate = new Date().toISOString().slice(0, 10),
-      platforms = ['Instagram', 'LinkedIn', 'TikTok'],
-      postsPerWeek = 5,
-      brand = null,
-      csvContext = null,
-    } = req.body as {
-      goal?: string;
-      campaignFocus?: string;
-      campaignRequirements?: string;
-      durationDays?: number;
-      startDate?: string;
-      platforms?: string[];
-      postsPerWeek?: number;
-      brand?: IncomingBrand | null;
-      csvContext?: Record<string, unknown> | null;
-    };
-
-    if (!campaignFocus.trim()) {
-      return res.status(400).json({ error: 'Please specify a campaign theme or topic focus.' });
-    }
-
     const targetCount = Math.min(30, Math.max(5, Math.round((durationDays / 7) * postsPerWeek)));
     const csvGroundingBlock =
       csvContext && typeof csvContext === 'object'
@@ -1239,6 +1736,7 @@ Rules:
       selection,
       prompt,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1291,6 +1789,23 @@ Rules:
 
     return res.json({ ...data, _aiMeta: meta });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalCalendarResult({
+        goal,
+        campaignFocus,
+        durationDays,
+        startDate,
+        platforms,
+        postsPerWeek,
+        brand,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, false);
   }
 });
@@ -1300,37 +1815,57 @@ Rules:
 // ---------------------------------------------------------------------------
 app.post('/api/bloom/analyze-data', async (req: Request, res: Response) => {
   const selection = resolveSelection(req.body?.aiConfig);
-  try {
-    const {
+  const {
+    summary,
+    platformBreakdown = [],
+    formatBreakdown = [],
+    sampleRows = [],
+    goal = 'Engagement & Conversions',
+    analysisMode = 'cross',
+    focusedPlatform = '',
+    selectedPlatforms = [],
+    datasetToPlatformMapping = null,
+    dataQuality = null,
+    brand = null,
+  } = (req.body || {}) as {
+    summary: Record<string, unknown>;
+    platformBreakdown: Record<string, unknown>[];
+    formatBreakdown: Record<string, unknown>[];
+    sampleRows: Record<string, unknown>[];
+    goal?: string;
+    analysisMode?: 'cross' | 'individual';
+    focusedPlatform?: string;
+    selectedPlatforms?: string[];
+    datasetToPlatformMapping?: Record<string, string> | null;
+    dataQuality?: Record<string, unknown> | null;
+    brand?: IncomingBrand | null;
+  };
+
+  if (!summary) {
+    return res.status(400).json({ error: 'No analytics summary data provided.' });
+  }
+
+  const abortController = attachRequestAbort(res);
+  if (shouldFastShiftToLocalRules(selection, false, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalAnalyticsInsights({
       summary,
       platformBreakdown,
       formatBreakdown,
       sampleRows,
-      goal = 'Engagement & Conversions',
-      analysisMode = 'cross',
-      focusedPlatform = '',
-      selectedPlatforms = [],
-      datasetToPlatformMapping = null,
-      dataQuality = null,
-      brand = null,
-    } = req.body as {
-      summary: Record<string, unknown>;
-      platformBreakdown: Record<string, unknown>[];
-      formatBreakdown: Record<string, unknown>[];
-      sampleRows: Record<string, unknown>[];
-      goal?: string;
-      analysisMode?: 'cross' | 'individual';
-      focusedPlatform?: string;
-      selectedPlatforms?: string[];
-      datasetToPlatformMapping?: Record<string, string> | null;
-      dataQuality?: Record<string, unknown> | null;
-      brand?: IncomingBrand | null;
-    };
+      goal,
+      analysisMode,
+      focusedPlatform,
+      dataQuality,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
 
-    if (!summary) {
-      return res.status(400).json({ error: 'No analytics summary data provided.' });
-    }
-
+  try {
     const activePlatList = Array.isArray(selectedPlatforms) && selectedPlatforms.length > 0
       ? selectedPlatforms
       : focusedPlatform
@@ -1373,6 +1908,7 @@ Instructions:
       selection,
       prompt,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1411,6 +1947,24 @@ Instructions:
 
     return res.json({ ...data, _aiMeta: meta });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalAnalyticsInsights({
+        summary,
+        platformBreakdown,
+        formatBreakdown,
+        sampleRows,
+        goal,
+        analysisMode,
+        focusedPlatform,
+        dataQuality,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, false);
   }
 });
@@ -1449,34 +2003,62 @@ app.post('/api/bloom/post-analysis', async (req: Request, res: Response) => {
   if (
     !postTitle.trim() &&
     !captionOrScript.trim() &&
+    !postUrl.trim() &&
     !notes.trim() &&
     !metricsRow &&
     !imageBase64
   ) {
     return res.status(400).json({
-      error: 'Provide a post title, caption/script, dataset row, or creative image to analyze.',
+      error: 'Provide a post URL, title, caption/script, dataset row, or creative image to analyze.',
     });
   }
 
-  let safePostUrlNote = '';
+  const abortController = attachRequestAbort(res);
+  let inspectedLink: ExtractedLinkData | null = null;
   if (typeof postUrl === 'string' && postUrl.trim()) {
-    try {
-      const parsed = new URL(postUrl.trim());
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        safePostUrlNote = `User-supplied reference URL (not fetched server-side): ${parsed.toString().slice(0, 300)}`;
-      }
-    } catch {
-      safePostUrlNote = '';
-    }
+    inspectedLink = await inspectPublicUrl(postUrl.trim(), abortController.signal);
   }
 
-  const hasImage = Boolean(imageBase64 && mimeType.startsWith('image/'));
-  const attachments: IncomingAttachment[] = hasImage
+  const hasUploadedImage = Boolean(imageBase64 && mimeType.startsWith('image/'));
+  const attachments: IncomingAttachment[] = hasUploadedImage
     ? [{ name: 'post-creative', mimeType, kind: 'image', base64Data: imageBase64 }]
     : [];
 
+  if (!hasUploadedImage && inspectedLink?.thumbnailUrl && doesSelectionSupportVision(selection)) {
+    const thumbAttachment = await fetchSafeImageAsAttachment(
+      inspectedLink.thumbnailUrl,
+      abortController.signal
+    );
+    if (thumbAttachment) {
+      attachments.push(thumbAttachment);
+    }
+  }
+  const hasImage = attachments.length > 0;
+  const resolvedTitle = postTitle.trim() || inspectedLink?.title || 'Linked Post';
+
+  if (shouldFastShiftToLocalRules(selection, hasImage, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalPostDeepDive({
+      platform,
+      postTitle: resolvedTitle,
+      format,
+      captionOrScript,
+      notes,
+      metricsRow,
+      platformBaseline,
+      inspectedLink,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      ...(inspectedLink ? { inspectedLink } : {}),
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
+
   try {
     const scopeDirective = formatAnalysisScopeDirective('individual', platform, [platform]);
+    const linkContextBlock = inspectedLink ? formatExtractedLinksForPrompt([inspectedLink]) : '';
     const prompt = `Perform an in-depth INDIVIDUAL POST DEEP-DIVE exclusively for ${platform}.
 ${formatBrandContext(brand)}
 ${scopeDirective}
@@ -1484,23 +2066,23 @@ ${scopeDirective}
 POST DETAILS:
 - Platform: ${platform}
 - Format: ${format}
-- Title / Topic: ${postTitle || 'Not specified'}
+- Title / Topic: ${resolvedTitle}
 ${captionOrScript ? `- Caption / Script / Copy:\n${captionOrScript.slice(0, 4000)}` : ''}
-${safePostUrlNote ? `- ${safePostUrlNote}` : ''}
 ${notes ? `- Creator Notes / Context: ${notes.slice(0, 1500)}` : ''}
 ${metricsRow ? `- Verified Post Metrics:\n${JSON.stringify(metricsRow, null, 2)}` : '- Verified Post Metrics: None supplied'}
 ${platformBaseline ? `- Platform Baseline Averages (from uploaded dataset):\n${JSON.stringify(platformBaseline, null, 2)}` : ''}
-
+${linkContextBlock}
 CRITICAL ACCURACY RULES:
-1. Only cite numbers present in Verified Post Metrics or Platform Baseline Averages in verifiedMetricsUsed.
-2. In unavailableMetricsNotice, honestly list relevant ${platform} metrics that were NOT supplied (e.g., retention curve, watch time, CTR, saves, impressions, or external URL live scrape) and state clearly that they are unavailable rather than guessing them.
-3. Evaluate strengths, weaknesses, and WHY the post performed well or underperformed compared to ${platform} expectations and the baseline (if provided).
+1. Only cite numbers present in Verified Post Metrics, Platform Baseline Averages, or explicitly verified public metadata from the inspected link in verifiedMetricsUsed.
+2. In unavailableMetricsNotice, honestly state what ${platform} metrics were NOT supplied or not publicly accessible from the link (e.g., retention curve, watch time, CTR, saves, impressions, or login-walled caption details) instead of guessing them.
+3. Evaluate strengths, weaknesses, and WHY the post performed well or underperformed compared to ${platform} expectations and the baseline (if provided), referencing the inspected link's title, caption/description, and thumbnail if available.
 4. Provide a ready-to-use ${platform}-native rewrite (captionOrScriptRewrite) and platformSpecificTweaks (e.g., for YouTube populate titleOptions and thumbnailConcept; for LinkedIn/X/Instagram populate formatRecommendation and seoKeywordsOrTags).`;
 
     const { data, meta } = await executeStructuredGeneration({
       selection,
       prompt,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       attachments,
       geminiSchema: {
         type: Type.OBJECT,
@@ -1553,11 +2135,34 @@ CRITICAL ACCURACY RULES:
       jsonExampleShape:
         '{"platform":"Instagram","postTitle":"","format":"","performanceVerdict":"Solid","verifiedMetricsUsed":[""],"unavailableMetricsNotice":"","whyItPerformed":"","strengths":[""],"weaknesses":[""],"hookImprovements":[""],"captionOrScriptRewrite":{"hook":"","body":"","cta":""},"platformSpecificTweaks":{"titleOptions":[""],"thumbnailConcept":"","seoKeywordsOrTags":[""],"formatRecommendation":""}}',
       validateAndNormalize: (raw) =>
-        validatePostDeepDiveResult(raw, platform, postTitle, format),
+        validatePostDeepDiveResult(raw, platform, resolvedTitle, format),
     });
 
-    return res.json({ ...data, _aiMeta: meta });
+    return res.json({
+      ...data,
+      ...(inspectedLink ? { inspectedLink } : {}),
+      _aiMeta: meta,
+    });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalPostDeepDive({
+        platform,
+        postTitle: resolvedTitle,
+        format,
+        captionOrScript,
+        notes,
+        metricsRow,
+        platformBaseline,
+        inspectedLink,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        ...(inspectedLink ? { inspectedLink } : {}),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, hasImage);
   }
 });
@@ -1607,6 +2212,8 @@ app.post('/api/bloom/competitor-analysis', async (req: Request, res: Response) =
   const safeWebsiteUrl = sanitizeHttpUrl(websiteUrl);
   const safeSocialUrl = sanitizeHttpUrl(socialProfileUrl);
 
+  const abortController = attachRequestAbort(res);
+  let inspectedLinks: ExtractedLinkData[] = [];
   try {
     const customCfg = isCustomProviderId(selection.providerId)
       ? getCustomProvider(selection.providerId)
@@ -1616,6 +2223,34 @@ app.post('/api/bloom/competitor-analysis', async (req: Request, res: Response) =
       selection.providerId === 'gemini_custom' ||
       customCfg?.apiFormat === 'gemini';
 
+    const urlsToInspect = [safeWebsiteUrl, safeSocialUrl].filter(Boolean);
+    inspectedLinks =
+      urlsToInspect.length > 0 ? await inspectMultipleUrls(urlsToInspect, abortController.signal) : [];
+    const inspectedLinksContext = formatExtractedLinksForPrompt(inspectedLinks);
+
+    if (shouldFastShiftToLocalRules(selection, false, false)) {
+      const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+      const localData = buildLocalCompetitorIntel({
+        platform,
+        competitorName: competitorName.trim(),
+        websiteUrl: safeWebsiteUrl,
+        socialProfileUrl: safeSocialUrl,
+        notes,
+        goal,
+        inspectedLinks,
+        brand,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        ...(safeWebsiteUrl ? { websiteUrl: safeWebsiteUrl } : {}),
+        ...(safeSocialUrl ? { socialProfileUrl: safeSocialUrl } : {}),
+        ...(inspectedLinks.length > 0 ? { inspectedLinks } : {}),
+        retrievedAt: new Date().toISOString(),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
+
     const scopeDirective = formatAnalysisScopeDirective('individual', platform, [platform]);
     const prompt = `Conduct a PLATFORM-SPECIFIC COMPETITOR INTELLIGENCE audit strictly for ${platform}.
 Competitor / Handle / Channel: ${competitorName.trim().slice(0, 140)}
@@ -1624,12 +2259,12 @@ ${safeSocialUrl ? `Competitor ${platform} Profile URL: ${safeSocialUrl}` : ''}
 Primary Brand Goal: ${goal.slice(0, 300)}
 ${notes.trim() ? `Observed User Notes on ${platform}:\n${notes.trim().slice(0, 3000)}` : `No raw ${platform} metrics table was uploaded for this competitor.`}
 ${formatBrandContext(brand)}
-${scopeDirective}
+${scopeDirective}${inspectedLinksContext}
 
 Instructions:
 - Keep EVERY section strictly specific to how this competitor operates on ${platform} (never copy generic cross-platform points or mix Instagram assumptions into YouTube/LinkedIn/X).
-- NEVER invent or guess private analytics such as competitor follower counts, exact engagement rates, impressions, or backend revenue unless directly verified from uploaded notes/public search snippets.
-- In observedVsEstimatedNote, explicitly distinguish what came from live public web search / supplied notes versus AI creative assessment, and state clearly what private analytics are unavailable.
+- NEVER invent or guess private analytics such as competitor follower counts, exact engagement rates, impressions, or backend revenue unless directly verified from uploaded notes/public search snippets/inspected URL metadata.
+- In observedVsEstimatedNote, explicitly distinguish what came from inspected URL content / live public web search / supplied notes versus AI creative assessment, and state clearly what private analytics are unavailable.
 - Detail the ${platform}-native formats used, posting cadence observations, recurring themes, engagement patterns, top-performing angles, gaps/opportunities, and a concrete differentiation playbook for ${brand?.name || 'the brand'} on ${platform}.`;
 
     const { data, meta, sources, retrievedAt } = await executeStructuredGeneration({
@@ -1637,6 +2272,7 @@ Instructions:
       prompt,
       useSearchGrounding: Boolean(useWebGrounding && isGeminiProvider),
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1686,11 +2322,34 @@ Instructions:
       ...data,
       ...(safeWebsiteUrl ? { websiteUrl: safeWebsiteUrl } : {}),
       ...(safeSocialUrl ? { socialProfileUrl: safeSocialUrl } : {}),
+      ...(inspectedLinks.length > 0 ? { inspectedLinks } : {}),
       retrievedAt,
       ...(sources.length > 0 ? { sources } : {}),
       _aiMeta: meta,
     });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalCompetitorIntel({
+        platform,
+        competitorName: competitorName.trim(),
+        websiteUrl: safeWebsiteUrl,
+        socialProfileUrl: safeSocialUrl,
+        notes,
+        goal,
+        inspectedLinks,
+        brand,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        ...(safeWebsiteUrl ? { websiteUrl: safeWebsiteUrl } : {}),
+        ...(safeSocialUrl ? { socialProfileUrl: safeSocialUrl } : {}),
+        ...(inspectedLinks.length > 0 ? { inspectedLinks } : {}),
+        retrievedAt: new Date().toISOString(),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, false);
   }
 });
@@ -1711,6 +2370,22 @@ app.post('/api/bloom/platform-playbook', async (req: Request, res: Response) => 
     useWebGrounding?: boolean;
     brand?: IncomingBrand | null;
   };
+
+  const abortController = attachRequestAbort(res);
+  if (shouldFastShiftToLocalRules(selection, false, false)) {
+    const reason = 'Default Gemini key unavailable — shifted to Local Rule Nodes';
+    const localData = buildLocalPlatformPlaybook({
+      platform,
+      goal,
+      brand,
+      reason,
+    });
+    return res.json({
+      ...localData,
+      retrievedAt: new Date().toISOString(),
+      _aiMeta: buildLocalRuleMeta(selection, reason),
+    });
+  }
 
   try {
     const customCfg = isCustomProviderId(selection.providerId)
@@ -1744,6 +2419,7 @@ Instructions:
       prompt,
       useSearchGrounding: Boolean(useWebGrounding && isGeminiProvider),
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -1802,6 +2478,20 @@ Instructions:
       _aiMeta: meta,
     });
   } catch (err) {
+    if (shouldCatchShiftToLocalRules(err, selection, abortController.signal.aborted)) {
+      const reason = describeLocalRuleReason(err);
+      const localData = buildLocalPlatformPlaybook({
+        platform,
+        goal,
+        brand,
+        reason,
+      });
+      return res.json({
+        ...localData,
+        retrievedAt: new Date().toISOString(),
+        _aiMeta: buildLocalRuleMeta(selection, reason),
+      });
+    }
     return sendAiJsonError(err, res, selection, false);
   }
 });
@@ -1888,6 +2578,7 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
    - timelineSteps: populate when the user asks for an action plan, schedule, growth roadmap, or next-7/14/30-day execution steps.
    - recommendations: 2 to 6 concrete, brand-aligned next steps tailored strictly to [${selectedPlatsSummary}].`;
 
+  const abortController = new AbortController();
   let clientClosed = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   const stopHeartbeat = () => {
@@ -1901,6 +2592,7 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
     stopHeartbeat();
     if (!res.writableEnded) {
       clientClosed = true;
+      abortController.abort(new Error('Client closed connection'));
     }
   });
 
@@ -1922,6 +2614,42 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
     }
   };
 
+  const emitLocalCsvPrompt = (reason: string) => {
+    writeEvent({
+      type: 'fallback',
+      fromProvider: selection.providerId,
+      fromModel: selection.modelId,
+      toProvider: LOCAL_RULES_PROVIDER_ID,
+      toModel: LOCAL_RULES_MODEL_ID,
+      reason,
+    });
+    const localResult = buildLocalCsvPromptResult({
+      prompt: userPrompt,
+      csvContext,
+      selectedPlatforms,
+      focusedPlatform,
+      reason,
+    });
+    writeEvent({
+      type: 'result',
+      result: localResult,
+      providerId: LOCAL_RULES_PROVIDER_ID,
+      modelId: LOCAL_RULES_MODEL_ID,
+    });
+    writeEvent({
+      type: 'done',
+      providerId: LOCAL_RULES_PROVIDER_ID,
+      modelId: LOCAL_RULES_MODEL_ID,
+    });
+    res.end();
+  };
+
+  if (shouldFastShiftToLocalRules(selection, false, false)) {
+    emitLocalCsvPrompt('Default Gemini key unavailable — shifted to Local Rule Nodes');
+    stopHeartbeat();
+    return;
+  }
+
   writeEvent({
     type: 'status',
     providerId: selection.providerId,
@@ -1934,6 +2662,7 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
       selection,
       prompt: promptText,
       refererUrl: getRequestReferer(req),
+      signal: abortController.signal,
       geminiSchema: {
         type: Type.OBJECT,
         properties: {
@@ -2045,19 +2774,44 @@ INSTRUCTIONS & VISUAL OUTPUT RULES:
       if (!res.writableEnded) res.end();
       return;
     }
+    if (shouldCatchShiftToLocalRules(err, selection, clientClosed)) {
+      emitLocalCsvPrompt(describeLocalRuleReason(err));
+      return;
+    }
     const safeMessage = redactSecrets(
       err instanceof Error ? err.message : 'Unable to analyze uploaded CSV prompt.'
     );
     const code = err instanceof AiProviderError ? err.code : 'UPSTREAM_ERROR';
+    const retryAfterSec =
+      err instanceof AiProviderError && err.retryAfterMs && err.retryAfterMs > 0
+        ? Math.ceil(err.retryAfterMs / 1000)
+        : undefined;
+    const attemptedModels =
+      err instanceof AiProviderError && Array.isArray(err.attemptedModels)
+        ? err.attemptedModels
+        : undefined;
+    const canRetry =
+      code !== 'AUTH_INVALID' && code !== 'QUOTA_EXHAUSTED' && code !== 'NOT_CONFIGURED';
+
     const fallbackCandidates =
       selection.fallbackMode !== 'off'
-        ? getFreeFallbackCandidates(selection.providerId, false, false, selection.modelId)
+        ? getFreeFallbackCandidates(
+            selection.providerId,
+            false,
+            false,
+            selection.modelId,
+            false,
+            code
+          )
         : [];
 
     writeEvent({
       type: 'error',
       error: safeMessage,
       code,
+      canRetry,
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+      ...(attemptedModels ? { attemptedModels } : {}),
       canFallback: fallbackCandidates.length > 0,
       fallbackCandidates,
     });
@@ -2081,13 +2835,25 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
   return next(err);
 });
 
+process.on('unhandledRejection', (reason) => {
+  const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+  console.warn('BLOOM unhandledRejection:', redactSecrets(msg));
+});
+
 async function startServer() {
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -2111,9 +2877,58 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  let listenAttempts = 0;
+  const maxListenAttempts = 8;
+  let shuttingDown = false;
+
+  const listenWithRetry = () => {
+    if (shuttingDown) return;
+    httpServer.listen(PORT, '0.0.0.0');
+  };
+
+  httpServer.on('listening', () => {
     console.log(`Bloom server running on http://0.0.0.0:${PORT}`);
   });
+
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE' && listenAttempts < maxListenAttempts && !shuttingDown) {
+      listenAttempts += 1;
+      console.warn(`Port ${PORT} is busy (attempt ${listenAttempts}/${maxListenAttempts}), retrying...`);
+      setTimeout(listenWithRetry, 300);
+      return;
+    }
+    console.error('Bloom server failed to bind port:', err.message);
+    process.exit(1);
+  });
+
+  const gracefulShutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    } catch {
+      // Ignore close error
+    }
+    try {
+      await viteServer?.close();
+    } catch {
+      // Ignore vite close error
+    }
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => {
+    void gracefulShutdown();
+  });
+  process.once('SIGINT', () => {
+    void gracefulShutdown();
+  });
+
+  listenWithRetry();
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Bloom server startup error:', redactSecrets(err instanceof Error ? err.message : String(err)));
+  process.exit(1);
+});

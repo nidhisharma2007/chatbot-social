@@ -8,7 +8,7 @@ interface TopBarProps {
   brandName: string | null;
   theme: 'light' | 'dark';
   aiModelLabel?: string;
-  aiStatus?: 'connected' | 'unconfigured' | 'unavailable';
+  aiStatus?: 'connected' | 'unconfigured' | 'unavailable' | 'local_fallback';
   onOpenProviders?: () => void;
   onToggleTheme: () => void;
   onNewSession: () => void;
@@ -81,6 +81,8 @@ export const TopBar: React.FC<TopBarProps> = ({
               className={`h-2 w-2 shrink-0 rounded-full ${
                 aiStatus === 'connected'
                   ? 'bg-teal-400'
+                  : aiStatus === 'local_fallback'
+                  ? 'bg-cyan-400'
                   : aiStatus === 'unavailable'
                   ? 'bg-rose-400'
                   : 'bg-amber-400'

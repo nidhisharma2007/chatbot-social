@@ -645,18 +645,24 @@ function isSummaryOrTotalRow(cols: string[], mapping: AnalyticsColumnMapping): b
   const titleIdx = mapping.title;
   const dateIdx = mapping.date;
   const platIdx = mapping.platform;
+  const fmtIdx = mapping.format;
   const checkCells = [
     typeof titleIdx === 'number' ? cols[titleIdx] : undefined,
     typeof dateIdx === 'number' ? cols[dateIdx] : undefined,
     typeof platIdx === 'number' ? cols[platIdx] : undefined,
+    typeof fmtIdx === 'number' ? cols[fmtIdx] : undefined,
     cols[0],
+    cols[1],
   ].filter((c): c is string => typeof c === 'string' && c.trim().length > 0);
 
-  return checkCells.some((cell) =>
-    /^(total|grand\s*total|subtotal|sum|summary|overall|average|avg|mean|all\s*posts?|all\s*videos?|all\s*content|report\s*total|---+|=+)$/i.test(
-      cell.trim()
-    ) || /^(total|grand\s*total|summary)\s*:/i.test(cell.trim())
-  );
+  return checkCells.some((cell) => {
+    const trimmed = cell.trim();
+    return (
+      /^(total|grand\s*total|subtotal|sum|summary|overall|average|avg|mean|all\s*(?:posts?|videos?|content|rows?)|report\s*total|---+|=+)(?:\s*[:(\[]|\s*\d+\s*(?:posts?|videos?|rows?)\)?|$)/i.test(
+        trimmed
+      ) || /^(total|grand\s*total|summary)\s*:/i.test(trimmed)
+    );
+  });
 }
 
 function isAllBlankOrSentinelRow(cols: string[]): boolean {
@@ -798,6 +804,10 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
         topFormat: '-',
         bestPostTitle: '-',
         weakPostTitle: '-',
+        reachPostCount: 0,
+        viewsPostCount: 0,
+        impressionsPostCount: 0,
+        hasMixedExposureMetrics: false,
       },
       platformBreakdown: [],
       formatBreakdown: [],
@@ -808,6 +818,14 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
   const totalReach = rows.reduce((acc, r) => acc + r.reach, 0);
   const totalSaves = rows.reduce((acc, r) => acc + r.saves, 0);
   const totalShares = rows.reduce((acc, r) => acc + r.shares, 0);
+  const reachPostCount = rows.filter((r) => r.reach > 0).length;
+  const viewsPostCount = rows.filter((r) => r.views > 0).length;
+  const impressionsPostCount = rows.filter((r) => (r.impressions ?? 0) > 0).length;
+  const hasMixedExposureMetrics = reachPostCount > 0 && viewsPostCount > 0;
+  const exposureCompatibilityWarning = hasMixedExposureMetrics
+    ? `Mixed exposure metrics detected: ${reachPostCount} post(s) report Reach (${totalReach.toLocaleString()}) and ${viewsPostCount} video/post item(s) report Views (${totalViews.toLocaleString()}). Reach and Views measure different exposure definitions and are kept strictly separate.`
+    : undefined;
+
   const engEligible = rows.filter((r) => r.reach > 0 || r.views > 0 || (r.impressions ?? 0) > 0);
   const avgEngagementRate =
     engEligible.length > 0
@@ -874,6 +892,11 @@ export function summarizeAnalyticsRows(rows: AnalyticsRow[]): {
     topFormat: formatBreakdown[0]?.label || 'Post',
     bestPostTitle,
     weakPostTitle,
+    reachPostCount,
+    viewsPostCount,
+    impressionsPostCount,
+    hasMixedExposureMetrics,
+    ...(exposureCompatibilityWarning ? { exposureCompatibilityWarning } : {}),
   };
 
   return { summary, platformBreakdown, formatBreakdown };
@@ -925,10 +948,9 @@ function buildRowFromColumns(
   const rawViewsVal = trackNum('views');
   const impressions = trackNum('impressions');
   const reachVal = trackNum('reach');
-  const rawViews = rawViewsVal ?? 0;
-  const reachRaw = reachVal ?? 0;
-  const reach = reachRaw > 0 ? reachRaw : rawViews > 0 ? rawViews : impressions ?? 0;
-  const views = rawViews > 0 ? rawViews : reachRaw > 0 ? reachRaw : impressions ?? 0;
+  // Strict metric separation: never copy Reach into Views or Views into Reach
+  const views = rawViewsVal ?? 0;
+  const reach = reachVal ?? 0;
 
   const likes = trackNum('likes') ?? 0;
   const comments = trackNum('comments') ?? 0;
@@ -951,7 +973,7 @@ function buildRowFromColumns(
     : undefined;
 
   const interactions = likes + comments + shares + saves;
-  const denom = reach > 0 ? reach : views > 0 ? views : 0;
+  const denom = reach > 0 ? reach : views > 0 ? views : (impressions ?? 0) > 0 ? (impressions ?? 0) : 0;
   let engagementRate = denom > 0 ? Number(((interactions / denom) * 100).toFixed(2)) : 0;
   if (denom > 0 && engagementRate > 100) {
     // Interactions exceed recorded exposure (counter mismatch or extreme viral edge)
@@ -1094,12 +1116,17 @@ export function deduplicateAnalyticsRows(rows: AnalyticsRow[]): {
       const existingSlotIdx = postSlotMap.get(slotKey);
       if (existingSlotIdx !== undefined) {
         const existing = kept[existingSlotIdx];
+        const existingExp = existing.views + existing.reach + (existing.impressions ?? 0);
+        const rowExp = row.views + row.reach + (row.impressions ?? 0);
         const oneIsSparse =
-          existing.views === 0 ||
-          row.views === 0 ||
+          existingExp === 0 ||
+          rowExp === 0 ||
           (existing.likes === 0 && existing.comments === 0) ||
           (row.likes === 0 && row.comments === 0);
-        const sameCoreMetrics = existing.views === row.views && existing.likes === row.likes;
+        const sameCoreMetrics =
+          existing.views === row.views &&
+          existing.reach === row.reach &&
+          existing.likes === row.likes;
         if (sameCoreMetrics || oneIsSparse) {
           duplicatesRemoved++;
           if (rowCompletenessScore(row) > rowCompletenessScore(existing)) {
@@ -1190,21 +1217,27 @@ function buildDataQualityReport(
     );
   }
 
+  const excludedRowsCount =
+    duplicatesRemoved +
+    stats.repeatedHeadersRemoved +
+    stats.summaryRowsRemoved +
+    stats.blankRowsRemoved;
+
   const totalDenominator = Math.max(1, stats.rawRowCount, cleanRowCount);
   const messRatio =
-    (duplicatesRemoved +
-      stats.repeatedHeadersRemoved +
-      stats.summaryRowsRemoved +
-      stats.blankRowsRemoved +
+    (excludedRowsCount +
       stats.malformedRowsCount * 1.5 +
       stats.invalidDateRowsCount +
       stats.rowsWithMissingValues * 0.6) /
     totalDenominator;
   const qualityScore = Math.max(15, Math.min(100, Math.round(100 - messRatio * 45)));
+  const qualityScoreFormula =
+    '100 − 45 × ((ExcludedRows + 1.5×Malformed + InvalidDates + 0.6×MissingValueRows) ÷ TotalDataRows)';
 
   return {
     rawRowCount: stats.rawRowCount,
     cleanRowCount,
+    excludedRowsCount,
     duplicatesRemoved,
     repeatedHeadersRemoved: stats.repeatedHeadersRemoved,
     summaryRowsRemoved: stats.summaryRowsRemoved,
@@ -1217,6 +1250,7 @@ function buildDataQualityReport(
     anomalousMetricRowsCount: stats.anomalousMetricRowsCount,
     missingByField: stats.missingByField,
     qualityScore,
+    qualityScoreFormula,
     issues,
   };
 }
@@ -1382,6 +1416,9 @@ function finalizeParsedMetadata(
       : null;
 
   const { summary, platformBreakdown, formatBreakdown } = summarizeAnalyticsRows(rows);
+  if (summary.exposureCompatibilityWarning) {
+    warnings.push(summary.exposureCompatibilityWarning);
+  }
 
   const resolvedFileId = fileId || `file-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const resolvedFileName = fileName || 'dataset.csv';

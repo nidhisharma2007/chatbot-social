@@ -27,9 +27,10 @@ import {
   SocialPlatform,
 } from '../types/bloom';
 import { buildCsvPromptContext } from '../utils/csvAnalytics';
-import { extractSseEvents, readResponseError } from '../utils/safeApi';
+import { extractSseEvents, readResponseError, SafeApiError } from '../utils/safeApi';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { PlatformIcon } from './PlatformIcon';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
 
 interface CsvAiPromptPanelProps {
   scopeKey: string;
@@ -46,6 +47,7 @@ interface CsvAiPromptPanelProps {
   onIncludePlatform?: (platform: SocialPlatform) => void;
   aiConfig?: AiSelectionConfig;
   onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenAiSettings?: () => void;
   extraContext?: Record<string, unknown>;
   quickPrompts?: string[];
 }
@@ -315,6 +317,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
   onIncludePlatform,
   aiConfig,
   onUpdateAiConfig,
+  onOpenAiSettings,
   extraContext,
   quickPrompts = DEFAULT_QUICK_PROMPTS,
 }) => {
@@ -467,6 +470,10 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
         const errObj = await readResponseError(res, 'Unable to analyze uploaded CSV data.');
         patchItem({
           error: errObj.message,
+          errorCode: errObj.code,
+          retryAfterSec: errObj.retryAfterSec,
+          attemptedModels: errObj.attemptedModels,
+          canRetry: errObj.canRetry,
           fallbackCandidates: errObj.fallbackCandidates,
         });
         return;
@@ -474,7 +481,7 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
 
       const reader = res.body?.getReader();
       if (!reader) {
-        patchItem({ error: 'Streaming response body unavailable.' });
+        patchItem({ error: 'Streaming response body unavailable.', canRetry: true });
         return;
       }
 
@@ -492,21 +499,39 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
             activeModelLabel = String(ev.modelId);
           }
         } else if (ev.type === 'fallback') {
-          activeModelLabel = `${String(ev.toProvider || '')} · ${String(ev.toModel || '')}`;
+          activeModelLabel =
+            ev.toProvider === 'local_rules' || ev.toModel === 'bloom-rule-nodes'
+              ? 'Local Rule Nodes'
+              : `${String(ev.toProvider || '')} · ${String(ev.toModel || '')}`;
         } else if (ev.type === 'result' && ev.result && typeof ev.result === 'object') {
           receivedResult = true;
           const modelStr =
-            typeof ev.modelId === 'string' && ev.modelId ? ev.modelId : activeModelLabel;
+            ev.providerId === 'local_rules' || ev.modelId === 'bloom-rule-nodes'
+              ? 'Local Rule Nodes'
+              : typeof ev.modelId === 'string' && ev.modelId
+              ? ev.modelId
+              : activeModelLabel;
           patchItem({
             response: ev.result as CsvAiPromptResponse,
             modelLabel: modelStr,
           });
         } else if (ev.type === 'error') {
+          const errCode = typeof ev.code === 'string' ? ev.code : undefined;
+          const isAuthOrQuota =
+            errCode === 'AUTH_INVALID' ||
+            errCode === 'QUOTA_EXHAUSTED' ||
+            errCode === 'NOT_CONFIGURED';
           patchItem({
             error:
               typeof ev.error === 'string' && ev.error
                 ? ev.error
                 : 'AI prompt analysis failed.',
+            errorCode: errCode,
+            retryAfterSec: typeof ev.retryAfterSec === 'number' ? ev.retryAfterSec : undefined,
+            attemptedModels: Array.isArray(ev.attemptedModels)
+              ? (ev.attemptedModels as string[])
+              : undefined,
+            canRetry: typeof ev.canRetry === 'boolean' ? ev.canRetry : !isAuthOrQuota,
             fallbackCandidates: Array.isArray(ev.fallbackCandidates)
               ? (ev.fallbackCandidates as FallbackCandidate[])
               : [],
@@ -539,7 +564,12 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
           ...prev,
           [scopeKey]: (prev[scopeKey] || []).map((it) =>
             it.id === itemId && !it.error && !it.response
-              ? { ...it, error: 'AI stream ended before returning a visual analysis.' }
+              ? {
+                  ...it,
+                  error: 'AI stream ended before returning a visual analysis.',
+                  errorCode: 'MALFORMED',
+                  canRetry: true,
+                }
               : it
           ),
         }));
@@ -547,10 +577,21 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
     } catch (err) {
       if (requestSeq !== requestSeqRef.current) return;
       if ((err as { name?: string })?.name === 'AbortError') {
-        patchItem({ error: 'Analysis cancelled.' });
+        patchItem({ error: 'Analysis cancelled.', errorCode: 'CANCELLED', canRetry: true });
+      } else if (err instanceof SafeApiError) {
+        patchItem({
+          error: err.message,
+          errorCode: err.code,
+          retryAfterSec: err.retryAfterSec,
+          attemptedModels: err.attemptedModels,
+          canRetry: err.canRetry,
+          fallbackCandidates: err.fallbackCandidates,
+        });
       } else {
         patchItem({
           error: err instanceof Error ? err.message : 'Unable to reach CSV AI engine.',
+          errorCode: 'NETWORK',
+          canRetry: true,
         });
       }
     } finally {
@@ -679,46 +720,34 @@ export const CsvAiPromptPanel: React.FC<CsvAiPromptPanelProps> = ({
               </div>
 
               {item.error && (
-                <div
-                  role="alert"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>{item.error}</span>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={isLoading}
-                      onClick={() => submitPrompt(item.prompt)}
-                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-[#0D1528] dark:text-rose-300"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                      <span>Retry</span>
-                    </button>
-                    {onUpdateAiConfig &&
-                      item.fallbackCandidates?.slice(0, 2).map((cand) => (
-                        <button
-                          key={`${cand.providerId}-${cand.modelId}`}
-                          type="button"
-                          disabled={isLoading}
-                          onClick={() => {
-                            const nextConfig: AiSelectionConfig = {
-                              providerId: cand.providerId,
-                              modelId: cand.modelId,
-                              fallbackMode: aiConfig?.fallbackMode || 'ask',
-                            };
-                            onUpdateAiConfig(nextConfig);
-                            submitPrompt(item.prompt, nextConfig);
-                          }}
-                          className="inline-flex items-center gap-1 rounded-md bg-cyan-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 dark:bg-cyan-500 dark:text-slate-950"
-                        >
-                          <span>Use {cand.modelName}</span>
-                        </button>
-                      ))}
-                  </div>
-                </div>
+                <ResilientErrorBanner
+                  message={item.error}
+                  code={item.errorCode}
+                  retryAfterSec={item.retryAfterSec}
+                  attemptedModels={item.attemptedModels}
+                  fallbackCandidates={item.fallbackCandidates}
+                  canRetry={!isLoading && (item.canRetry ?? true)}
+                  aiConfig={aiConfig}
+                  onRetry={() => submitPrompt(item.prompt)}
+                  onSelectFallback={
+                    onUpdateAiConfig
+                      ? (cand) => {
+                          const nextConfig: AiSelectionConfig = {
+                            providerId: cand.providerId,
+                            modelId: cand.modelId,
+                            fallbackMode: aiConfig?.fallbackMode || 'ask',
+                            visionProviderId: aiConfig?.visionProviderId,
+                            visionModelId: aiConfig?.visionModelId,
+                            imageProviderId: aiConfig?.imageProviderId,
+                            imageModelId: aiConfig?.imageModelId,
+                          };
+                          onUpdateAiConfig(nextConfig);
+                          submitPrompt(item.prompt, nextConfig);
+                        }
+                      : undefined
+                  }
+                  onOpenAiSettings={onOpenAiSettings}
+                />
               )}
 
               {!item.response && !item.error && (

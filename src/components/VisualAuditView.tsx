@@ -16,6 +16,7 @@ import {
   AiSelectionConfig,
   ALL_PLATFORMS,
   BrandProfile,
+  InspectedLinkSummary,
   SocialPlatform,
   VisualAuditRecord,
   VisualAuditResult,
@@ -23,13 +24,17 @@ import {
 import { fileToAttachment, IMAGE_FILE_ACCEPT } from '../utils/fileHelpers';
 import { BloomCore } from './BloomCore';
 import { PlatformIcon } from './PlatformIcon';
-import { safeFetchJson } from '../utils/safeApi';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
+import { InspectedLinkList } from './InspectedLinkList';
+import { SafeApiError, safeFetchJson } from '../utils/safeApi';
 import { copyTextToClipboard } from '../utils/clipboard';
 
 interface VisualAuditViewProps {
   brand: BrandProfile | null;
   scopeId?: string;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenProviders?: () => void;
   audits?: VisualAuditRecord[];
   onSaveAudit?: (record: VisualAuditRecord) => void;
   onDeleteAudit?: (id: string) => void;
@@ -48,6 +53,8 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
   brand,
   scopeId = 'brandless',
   aiConfig,
+  onUpdateAiConfig,
+  onOpenProviders,
   audits = [],
   onSaveAudit,
   onDeleteAudit,
@@ -58,6 +65,9 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
   const [imageBase64, setImageBase64] = useState<string>('');
   const [mimeType, setMimeType] = useState<string>('image/jpeg');
   const [fileName, setFileName] = useState<string>('');
+  const [sourceUrl, setSourceUrl] = useState<string>('');
+  const [inspectedLinkPreview, setInspectedLinkPreview] = useState<InspectedLinkSummary | null>(null);
+  const [isInspectingLink, setIsInspectingLink] = useState(false);
   const [targetPlatform, setTargetPlatform] = useState<SocialPlatform>(
     brand?.preferredPlatforms?.[0] || 'Instagram'
   );
@@ -67,23 +77,27 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
   >('hierarchy_layout');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [auditError, setAuditError] = useState<SafeApiError | null>(null);
   const [result, setResult] = useState<VisualAuditResult | null>(null);
   const [activeAuditId, setActiveAuditId] = useState<string | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
 
+  const hasCreativeInput = Boolean(imageBase64 || sourceUrl.trim());
+
   const currentStep = useMemo(() => {
     if (result) return 5;
     if (isAnalyzing) return 4;
-    if (!imageBase64) return 1;
+    if (!hasCreativeInput) return 1;
     if (!targetPlatform) return 3;
     return 4;
-  }, [result, isAnalyzing, imageBase64, targetPlatform]);
+  }, [result, isAnalyzing, hasCreativeInput, targetPlatform]);
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
+    setAuditError(null);
     try {
       const att = await fileToAttachment(file);
       if (!att.base64Data || !att.previewUrl) {
@@ -102,10 +116,42 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
     }
   };
 
-  const runAudit = async () => {
-    if (!imageBase64 || isAnalyzing) return;
+  const handleInspectLink = async () => {
+    const trimmed = sourceUrl.trim();
+    if (!trimmed || isInspectingLink) return;
+    setIsInspectingLink(true);
+    setErrorMsg('');
+    setAuditError(null);
+    try {
+      const data = await safeFetchJson<{ link: InspectedLinkSummary | null }>(
+        '/api/bloom/inspect-link',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: trimmed }),
+        },
+        'Failed to inspect link.'
+      );
+      if (data.link) {
+        setInspectedLinkPreview(data.link);
+        if (!imageBase64 && data.link.thumbnailUrl) {
+          setPreviewUrl(data.link.thumbnailUrl);
+          setFileName(data.link.title || `${data.link.platform} Preview`);
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to inspect link.');
+    } finally {
+      setIsInspectingLink(false);
+    }
+  };
+
+  const runAudit = async (configOverride?: AiSelectionConfig) => {
+    if ((!imageBase64 && !sourceUrl.trim()) || isAnalyzing) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsAnalyzing(true);
     setErrorMsg('');
+    setAuditError(null);
     try {
       const data = await safeFetchJson<VisualAuditResult>(
         '/api/bloom/visual-audit',
@@ -113,31 +159,45 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            imageBase64,
+            imageBase64: imageBase64 || undefined,
             mimeType,
-            targetPlatform,
+            sourceUrl: sourceUrl.trim() || undefined,
             contextNotes,
+            targetPlatform,
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Visual audit failed.'
       );
       setResult(data);
+      if (data.inspectedLink) {
+        setInspectedLinkPreview(data.inspectedLink);
+        if (!previewUrl && data.inspectedLink.thumbnailUrl) {
+          setPreviewUrl(data.inspectedLink.thumbnailUrl);
+        }
+      }
       const record: VisualAuditRecord = {
         id: `va-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         brandId: scopeId,
         platform: targetPlatform,
         creativeGoal: contextNotes,
-        imageName: fileName || 'creative.png',
-        imagePreviewUrl: previewUrl || undefined,
+        imageName: fileName || data.inspectedLink?.title || sourceUrl.trim() || 'creative.png',
+        imagePreviewUrl: previewUrl || data.inspectedLink?.thumbnailUrl || undefined,
         createdAt: new Date().toISOString(),
         result: data,
       };
       setActiveAuditId(record.id);
       onSaveAudit?.(record);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to analyze visual.');
+      if (err instanceof SafeApiError) {
+        setAuditError(err);
+        setErrorMsg(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Failed to analyze visual.';
+        setAuditError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setErrorMsg(msg);
+      }
     } finally {
       setIsAnalyzing(false);
     }
@@ -153,6 +213,7 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
     setActiveAuditId(rec.id);
     setShowHistory(false);
     setErrorMsg('');
+    setAuditError(null);
   };
 
   const handleCopyPrompt = async () => {
@@ -427,6 +488,35 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
                 />
               </label>
             )}
+
+            <div className="mt-4 border-t border-slate-200/80 pt-3.5 dark:border-slate-800">
+              <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Or Paste a Public Post / Video URL
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="url"
+                  value={sourceUrl}
+                  onChange={(e) => {
+                    setSourceUrl(e.target.value);
+                    if (inspectedLinkPreview) setInspectedLinkPreview(null);
+                  }}
+                  placeholder="https://youtube.com/watch?v=... or public post URL"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={handleInspectLink}
+                  disabled={!sourceUrl.trim() || isInspectingLink}
+                  className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-cyan-700 hover:border-cyan-500/40 disabled:opacity-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-cyan-300"
+                >
+                  {isInspectingLink ? 'Reading...' : 'Fetch'}
+                </button>
+              </div>
+              {inspectedLinkPreview && (
+                <InspectedLinkList links={[inspectedLinkPreview]} heading="Link Preview" />
+              )}
+            </div>
           </div>
 
           {/* Steps 2-4: Brand Context, Target Platform, Context & Run */}
@@ -490,20 +580,42 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
               />
             </div>
 
-            {errorMsg && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
-              >
-                {errorMsg}
-              </div>
+            {(auditError || errorMsg) && (
+              <ResilientErrorBanner
+                message={auditError?.message || errorMsg}
+                code={auditError?.code}
+                retryAfterSec={auditError?.retryAfterSec}
+                attemptedModels={auditError?.attemptedModels}
+                fallbackCandidates={auditError?.fallbackCandidates}
+                canRetry={auditError?.canRetry ?? true}
+                aiConfig={aiConfig}
+                onRetry={hasCreativeInput ? () => runAudit() : undefined}
+                onSelectFallback={
+                  onUpdateAiConfig && hasCreativeInput
+                    ? (cand) => {
+                        const nextCfg: AiSelectionConfig = {
+                          providerId: cand.providerId,
+                          modelId: cand.modelId,
+                          fallbackMode: aiConfig?.fallbackMode || 'ask',
+                          visionProviderId: cand.providerId,
+                          visionModelId: cand.modelId,
+                          imageProviderId: aiConfig?.imageProviderId,
+                          imageModelId: aiConfig?.imageModelId,
+                        };
+                        onUpdateAiConfig(nextCfg);
+                        runAudit(nextCfg);
+                      }
+                    : undefined
+                }
+                onOpenAiSettings={onOpenProviders}
+              />
             )}
 
             <motion.button
               whileTap={{ scale: 0.98 }}
               type="button"
-              onClick={runAudit}
-              disabled={!imageBase64 || isAnalyzing}
+              onClick={() => runAudit()}
+              disabled={!hasCreativeInput || isAnalyzing}
               className="w-full rounded-lg bg-cyan-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-cyan-500 dark:text-slate-950 dark:hover:bg-cyan-400"
             >
               {isAnalyzing ? 'Analyzing Creative...' : '4. Run Visual Audit'}
@@ -583,6 +695,12 @@ export const VisualAuditView: React.FC<VisualAuditViewProps> = ({
                 <p className="mt-2 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
                   {result.overallEvaluation}
                 </p>
+                {result.inspectedLink && (
+                  <InspectedLinkList
+                    links={[result.inspectedLink]}
+                    heading="Inspected Source Link"
+                  />
+                )}
               </div>
 
               {/* 4-Pillar Subjective Craft Scores */}

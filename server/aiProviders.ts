@@ -30,6 +30,7 @@ export interface AiModelInfo {
   supportsVision: boolean;
   supportsJson: boolean;
   supportsSearchGrounding?: boolean;
+  supportsImageGeneration?: boolean;
   contextLength?: number;
   note?: string;
 }
@@ -58,6 +59,10 @@ export interface AiSelectionConfig {
   providerId: AiProviderId;
   modelId: string;
   fallbackMode: FallbackMode;
+  visionProviderId?: AiProviderId;
+  visionModelId?: string;
+  imageProviderId?: AiProviderId;
+  imageModelId?: string;
 }
 
 export interface FallbackCandidate {
@@ -66,6 +71,7 @@ export interface FallbackCandidate {
   modelId: string;
   modelName: string;
   tier: ModelTier;
+  capability?: 'text' | 'vision' | 'image';
 }
 
 export class AiProviderError extends Error {
@@ -81,6 +87,7 @@ export class AiProviderError extends Error {
     | 'UPSTREAM_ERROR';
   retryable: boolean;
   retryAfterMs?: number;
+  attemptedModels?: string[];
 
   constructor(
     message: string,
@@ -89,6 +96,7 @@ export class AiProviderError extends Error {
       code: AiProviderError['code'];
       retryable: boolean;
       retryAfterMs?: number;
+      attemptedModels?: string[];
     }
   ) {
     super(redactSecrets(message));
@@ -97,6 +105,9 @@ export class AiProviderError extends Error {
     this.retryable = opts.retryable;
     if (typeof opts.retryAfterMs === 'number' && opts.retryAfterMs > 0) {
       this.retryAfterMs = opts.retryAfterMs;
+    }
+    if (Array.isArray(opts.attemptedModels) && opts.attemptedModels.length > 0) {
+      this.attemptedModels = opts.attemptedModels;
     }
   }
 }
@@ -133,9 +144,121 @@ export function getCachedGeminiClient(apiKey: string, baseUrl?: string): GoogleG
   return client;
 }
 
+interface DefaultGeminiHealthState {
+  keyHash: string;
+  ok: boolean;
+  message: string;
+  testedAt: string;
+}
+
+let defaultGeminiHealth: DefaultGeminiHealthState | null = null;
+let defaultGeminiProbePromise: Promise<void> | null = null;
+
+function hashApiKey(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex');
+}
+
+export function recordDefaultGeminiHealth(apiKey: string, ok: boolean, message: string): void {
+  const trimmed = apiKey.trim();
+  if (!trimmed) {
+    defaultGeminiHealth = null;
+    return;
+  }
+  defaultGeminiHealth = {
+    keyHash: hashApiKey(trimmed),
+    ok,
+    message: redactSecrets(message, [trimmed]),
+    testedAt: new Date().toISOString(),
+  };
+}
+
+export function isDefaultGeminiKnownInvalid(): boolean {
+  const envKey = getServerGeminiKey();
+  if (!envKey) return true;
+  if (!defaultGeminiHealth) return false;
+  return defaultGeminiHealth.keyHash === hashApiKey(envKey) && !defaultGeminiHealth.ok;
+}
+
+async function probeDefaultGeminiIfUnchecked(): Promise<void> {
+  const envKey = getServerGeminiKey();
+  if (!envKey) {
+    defaultGeminiHealth = null;
+    return;
+  }
+  const keyHash = hashApiKey(envKey);
+  if (defaultGeminiHealth && defaultGeminiHealth.keyHash === keyHash) {
+    return;
+  }
+  if (defaultGeminiProbePromise) {
+    await defaultGeminiProbePromise;
+    return;
+  }
+
+  defaultGeminiProbePromise = (async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const ai = getCachedGeminiClient(envKey);
+      await Promise.race([
+        ai.models.list({ config: { pageSize: 1 } }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Gemini probe timed out')), 1800);
+        }),
+      ]);
+      recordDefaultGeminiHealth(envKey, true, 'Configured via server environment.');
+    } catch (err) {
+      const classified = classifyThrownProviderError(err, 'Default Gemini', [envKey]);
+      if (classified.code === 'AUTH_INVALID') {
+        recordDefaultGeminiHealth(envKey, false, classified.message);
+      }
+      // Do not mark unavailable on transient network/timeout blips during boot
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      defaultGeminiProbePromise = null;
+    }
+  })();
+
+  await defaultGeminiProbePromise;
+}
+
 // ---------------------------------------------------------------------------
 // Static & Dynamic Model Catalogs
 // ---------------------------------------------------------------------------
+export const GEMINI_IMAGE_MODELS: AiModelInfo[] = [
+  {
+    id: 'gemini-3.1-flash-lite-image',
+    name: 'Gemini 3.1 Flash Lite Image',
+    tier: 'free-tier',
+    isPaid: false,
+    speedHint: 'fast',
+    supportsVision: true,
+    supportsJson: false,
+    supportsImageGeneration: true,
+    note: 'Fast multimodal image generation & product reference editing',
+  },
+  {
+    id: 'gemini-nano-banana-3',
+    name: 'Nano Banana 3 Image',
+    tier: 'free-tier',
+    isPaid: false,
+    speedHint: 'balanced',
+    supportsVision: true,
+    supportsJson: false,
+    supportsImageGeneration: true,
+    note: 'High-detail image generation fallback model',
+  },
+  {
+    id: 'gemini-3-pro-image',
+    name: 'Gemini 3 Pro Image',
+    tier: 'paid',
+    isPaid: true,
+    speedHint: 'reasoning',
+    supportsVision: true,
+    supportsJson: false,
+    supportsImageGeneration: true,
+    note: 'Studio-grade image rendering (requires billing-enabled key)',
+  },
+];
+
 export const GEMINI_DEFAULT_MODELS: AiModelInfo[] = [
   {
     id: 'gemini-4-hydrogen',
@@ -146,6 +269,7 @@ export const GEMINI_DEFAULT_MODELS: AiModelInfo[] = [
     supportsVision: true,
     supportsJson: true,
     supportsSearchGrounding: true,
+    supportsImageGeneration: false,
     contextLength: 1000000,
     note: 'Default BLOOM multimodal strategist & structured analyzer',
   },
@@ -158,9 +282,11 @@ export const GEMINI_DEFAULT_MODELS: AiModelInfo[] = [
     supportsVision: true,
     supportsJson: true,
     supportsSearchGrounding: true,
+    supportsImageGeneration: false,
     contextLength: 1000000,
     note: 'Fastest Gemini chat streaming with minimal thinking latency',
   },
+  ...GEMINI_IMAGE_MODELS.slice(0, 2),
 ];
 
 export const GEMINI_CUSTOM_MODELS: AiModelInfo[] = [
@@ -174,6 +300,7 @@ export const GEMINI_CUSTOM_MODELS: AiModelInfo[] = [
     supportsVision: true,
     supportsJson: true,
     supportsSearchGrounding: true,
+    supportsImageGeneration: false,
     contextLength: 1000000,
     note: 'Requires billing-enabled personal Gemini key',
   },
@@ -186,9 +313,11 @@ export const GEMINI_CUSTOM_MODELS: AiModelInfo[] = [
     supportsVision: true,
     supportsJson: true,
     supportsSearchGrounding: true,
+    supportsImageGeneration: false,
     contextLength: 1000000,
     note: 'Deep reasoning model — requires paid Gemini key',
   },
+  GEMINI_IMAGE_MODELS[2],
 ];
 
 const CURATED_OPENROUTER_FREE_DEFAULTS: AiModelInfo[] = [
@@ -292,38 +421,69 @@ async function fetchWithTimeout(
   }
 }
 
-function extractUpstreamErrorMessage(rawText: string): string {
+function extractUpstreamPayloadDetails(rawText: string): {
+  message: string;
+  embeddedStatus?: number;
+  retryAfterMs?: number;
+} {
   const trimmed = rawText.trim();
-  if (!trimmed) return '';
+  if (!trimmed) return { message: '' };
   if (trimmed.startsWith('<')) {
-    return 'Upstream service returned an HTML error page instead of JSON.';
+    return { message: 'Upstream service returned an HTML error page instead of JSON.' };
   }
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+
+  const jsonStart = trimmed.indexOf('{');
+  if (jsonStart >= 0) {
+    const candidate = trimmed.slice(jsonStart);
     try {
-      const parsed = JSON.parse(trimmed) as {
-        error?: { message?: string; status?: string } | string;
+      const parsed = JSON.parse(candidate) as {
+        error?: {
+          code?: number;
+          message?: string;
+          status?: string;
+          details?: Array<{ retryDelay?: string }>;
+        } | string;
         message?: string;
         detail?: string;
+        code?: number;
       };
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        let embeddedStatus = typeof parsed.code === 'number' ? parsed.code : undefined;
+        let retryAfterMs: number | undefined;
+        let message = '';
         if (typeof parsed.error === 'string' && parsed.error.trim()) {
-          return parsed.error.trim();
+          message = parsed.error.trim();
+        } else if (parsed.error && typeof parsed.error === 'object') {
+          if (typeof parsed.error.code === 'number') embeddedStatus = parsed.error.code;
+          if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+            message = parsed.error.message.trim();
+          }
+          if (Array.isArray(parsed.error.details)) {
+            for (const d of parsed.error.details) {
+              if (typeof d?.retryDelay === 'string') {
+                const match = d.retryDelay.match(/(\d+(?:\.\d+)?)s/i);
+                if (match) {
+                  retryAfterMs = Math.min(15000, Math.round(Number(match[1]) * 1000));
+                }
+              }
+            }
+          }
         }
-        if (parsed.error && typeof parsed.error === 'object' && typeof parsed.error.message === 'string') {
-          return parsed.error.message.trim();
+        if (!message && typeof parsed.message === 'string' && parsed.message.trim()) {
+          message = parsed.message.trim();
         }
-        if (typeof parsed.message === 'string' && parsed.message.trim()) {
-          return parsed.message.trim();
+        if (!message && typeof parsed.detail === 'string' && parsed.detail.trim()) {
+          message = parsed.detail.trim();
         }
-        if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
-          return parsed.detail.trim();
+        if (message || embeddedStatus) {
+          return { message: message || trimmed, embeddedStatus, retryAfterMs };
         }
       }
     } catch {
       // Fall back to clean string slice below
     }
   }
-  return trimmed;
+  return { message: trimmed };
 }
 
 function parseRetryAfterMs(headerVal: string | null | undefined): number | undefined {
@@ -332,72 +492,154 @@ function parseRetryAfterMs(headerVal: string | null | undefined): number | undef
   if (!trimmed) return undefined;
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(Math.round(seconds * 1000), 12000);
+    return Math.min(Math.round(seconds * 1000), 15000);
   }
   const dateMs = Date.parse(trimmed);
   if (!Number.isNaN(dateMs)) {
     const delta = dateMs - Date.now();
-    if (delta > 0) return Math.min(delta, 12000);
+    if (delta > 0) return Math.min(delta, 15000);
   }
   return undefined;
 }
 
-function classifyHttpError(
+export function classifyHttpError(
   status: number,
   rawText: string,
   providerLabel: string,
   keysToRedact: string[] = [],
   retryAfterMs?: number
 ): AiProviderError {
-  const extracted = extractUpstreamErrorMessage(rawText);
-  const cleanText = redactSecrets(extracted || rawText, keysToRedact);
+  const details = extractUpstreamPayloadDetails(rawText);
+  const resolvedStatus =
+    typeof details.embeddedStatus === 'number' && details.embeddedStatus >= 400
+      ? details.embeddedStatus
+      : status;
+  const resolvedRetryAfter = retryAfterMs ?? details.retryAfterMs;
+  const cleanText = redactSecrets(details.message || rawText, keysToRedact);
   const lower = cleanText.toLowerCase();
 
-  if (status === 401 || status === 403 || lower.includes('api_key_invalid') || lower.includes('invalid api key') || lower.includes('unauthorized') || lower.includes('expired')) {
-    return new AiProviderError(
-      `${providerLabel} API key was rejected or lacks permission. Please verify the key in AI Providers.`,
-      { statusCode: 401, code: 'AUTH_INVALID', retryable: false }
-    );
+  if (
+    resolvedStatus === 401 ||
+    resolvedStatus === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('api key not valid') ||
+    lower.includes('access_token_type_unsupported') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('unauthorized') ||
+    lower.includes('permission_denied') ||
+    lower.includes('expired')
+  ) {
+    const authMessage =
+      providerLabel === 'Default Gemini'
+        ? 'Default Gemini API key (GEMINI_API_KEY) was rejected or is invalid. Check your key in Settings > Secrets, or switch to another provider in AI Providers.'
+        : `${providerLabel} API key was rejected or lacks permission. Please verify the key in AI Providers.`;
+    return new AiProviderError(authMessage, {
+      statusCode: 401,
+      code: 'AUTH_INVALID',
+      retryable: false,
+    });
   }
   if (
     lower.includes('insufficient_quota') ||
     lower.includes('billing') ||
     lower.includes('credit balance') ||
-    lower.includes('exceeded your current quota')
+    lower.includes('exceeded your current quota') ||
+    lower.includes('check your plan') ||
+    lower.includes('free_tier_requests') && lower.includes('limit: 0')
   ) {
     return new AiProviderError(
       `${providerLabel} quota or billing allowance is exhausted on this key. Switch to an alternative provider or add credits.`,
-      { statusCode: 429, code: 'QUOTA_EXHAUSTED', retryable: false, retryAfterMs }
+      { statusCode: 429, code: 'QUOTA_EXHAUSTED', retryable: false, retryAfterMs: resolvedRetryAfter }
     );
   }
-  if (status === 404 || lower.includes('is not found for api version') || lower.includes('model not found') || lower.includes('does not exist')) {
+  if (
+    resolvedStatus === 404 ||
+    lower.includes('is not found for api version') ||
+    lower.includes('model not found') ||
+    lower.includes('does not exist') ||
+    lower.includes('not_found')
+  ) {
     return new AiProviderError(
-      `${providerLabel} model is unavailable or not found (${status}). Try retrying or switching to another model.`,
+      `${providerLabel} model is unavailable or not found (${resolvedStatus}). Try switching to another model.`,
       { statusCode: 404, code: 'UNAVAILABLE', retryable: false }
     );
   }
-  if (status === 429 || lower.includes('rate limit') || lower.includes('resource_exhausted') || lower.includes('too many requests')) {
+  if (
+    resolvedStatus === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests')
+  ) {
     return new AiProviderError(
-      `${providerLabel} rate limit reached. Retrying with backoff or switching to an available alternative.`,
-      { statusCode: 429, code: 'RATE_LIMIT', retryable: true, retryAfterMs }
+      `${providerLabel} rate limit reached (HTTP 429). Retrying with backoff or switching to an available alternative.`,
+      { statusCode: 429, code: 'RATE_LIMIT', retryable: true, retryAfterMs: resolvedRetryAfter }
     );
   }
-  if (status === 500 || status === 502 || status === 503 || status === 504 || lower.includes('unavailable') || lower.includes('overloaded') || lower.includes('high demand')) {
+  if (
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    resolvedStatus === 504 ||
+    resolvedStatus === 408
+  ) {
     return new AiProviderError(
-      `${providerLabel} is temporarily overloaded (${status}). You can retry or switch providers.`,
-      { statusCode: status >= 500 && status < 600 ? status : 503, code: 'UNAVAILABLE', retryable: true, retryAfterMs }
+      `${providerLabel} request timed out (${resolvedStatus}). Retrying or switch to a faster model.`,
+      { statusCode: 504, code: 'TIMEOUT', retryable: true, retryAfterMs: resolvedRetryAfter }
     );
   }
-  if (status === 413 || lower.includes('context length') || lower.includes('too large')) {
+  if (
+    resolvedStatus === 500 ||
+    resolvedStatus === 502 ||
+    resolvedStatus === 503 ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand') ||
+    lower.includes('econnreset') ||
+    lower.includes('socket hang up') ||
+    lower.includes('fetch failed')
+  ) {
+    return new AiProviderError(
+      `${providerLabel} is temporarily overloaded or unavailable (${resolvedStatus >= 500 ? resolvedStatus : 503}). You can retry or switch providers.`,
+      {
+        statusCode: resolvedStatus >= 500 && resolvedStatus < 600 ? resolvedStatus : 503,
+        code: 'UNAVAILABLE',
+        retryable: true,
+        retryAfterMs: resolvedRetryAfter,
+      }
+    );
+  }
+  if (resolvedStatus === 413 || lower.includes('context length') || lower.includes('too large')) {
     return new AiProviderError(
       `${providerLabel} request exceeded model context/TPM limit. Try shortening history or switching models.`,
       { statusCode: 413, code: 'UPSTREAM_ERROR', retryable: false }
     );
   }
   return new AiProviderError(
-    cleanText.slice(0, 260) || `${providerLabel} returned HTTP ${status}.`,
-    { statusCode: status >= 400 && status < 600 ? status : 500, code: 'UPSTREAM_ERROR', retryable: status >= 500 }
+    cleanText.slice(0, 260) || `${providerLabel} returned HTTP ${resolvedStatus}.`,
+    {
+      statusCode: resolvedStatus >= 400 && resolvedStatus < 600 ? resolvedStatus : 500,
+      code: 'UPSTREAM_ERROR',
+      retryable: resolvedStatus >= 500,
+    }
   );
+}
+
+export function classifyThrownProviderError(
+  err: unknown,
+  providerLabel: string,
+  keysToRedact: string[] = []
+): AiProviderError {
+  if (err instanceof AiProviderError) return err;
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Upstream error');
+  const errObj = typeof err === 'object' && err !== null ? (err as { status?: unknown; statusCode?: unknown; code?: unknown }) : null;
+  const errStatus =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : 500;
+  return classifyHttpError(errStatus, rawMsg, providerLabel, keysToRedact);
 }
 
 export async function safeReadJsonResponse<T = unknown>(
@@ -790,22 +1032,34 @@ export async function testProviderConnection(
       if (!envKey) {
         return {
           ok: false,
-          message: 'Default Gemini key (GEMINI_API_KEY) is not configured in environment.',
+          message: 'Default Gemini key (GEMINI_API_KEY) is not configured in Settings > Secrets.',
         };
       }
       const ai = getCachedGeminiClient(envKey);
-      const pager = await Promise.race([
-        ai.models.list({ config: { pageSize: 5 } }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini connection check timed out.')), 10000)
-        ),
-      ]);
-      void pager;
-      return {
-        ok: true,
-        message: 'Default Gemini API is reachable and ready.',
-        models: GEMINI_DEFAULT_MODELS,
-      };
+      try {
+        const pager = await Promise.race([
+          ai.models.list({ config: { pageSize: 5 } }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini connection check timed out.')), 10000)
+          ),
+        ]);
+        void pager;
+        recordDefaultGeminiHealth(envKey, true, 'Default Gemini API is reachable and ready.');
+        return {
+          ok: true,
+          message: 'Default Gemini API is reachable and ready.',
+          models: GEMINI_DEFAULT_MODELS,
+        };
+      } catch (err) {
+        const classified = classifyThrownProviderError(err, 'Default Gemini', [envKey]);
+        if (classified.code === 'AUTH_INVALID') {
+          recordDefaultGeminiHealth(envKey, false, classified.message);
+        }
+        return {
+          ok: false,
+          message: classified.message,
+        };
+      }
     }
 
     if (isCustomProviderId(providerId)) {
@@ -964,7 +1218,14 @@ function buildCustomProviderSummary(custom: CustomProviderRecord): ProviderSumma
 }
 
 export async function getAllProvidersSummary(): Promise<ProviderSummary[]> {
-  const defaultConfigured = Boolean(getServerGeminiKey());
+  await probeDefaultGeminiIfUnchecked();
+
+  const serverGeminiKey = getServerGeminiKey();
+  const defaultConfigured = Boolean(serverGeminiKey);
+  const defaultKeyHash = serverGeminiKey ? hashApiKey(serverGeminiKey) : '';
+  const defaultHealthMatches =
+    Boolean(defaultGeminiHealth) && defaultGeminiHealth!.keyHash === defaultKeyHash;
+  const defaultHealthy = !defaultHealthMatches || defaultGeminiHealth!.ok;
   const customMeta = getProviderVaultMeta('gemini_custom');
   const openrouterMeta = getProviderVaultMeta('openrouter');
   const groqMeta = getProviderVaultMeta('groq');
@@ -1038,10 +1299,16 @@ export async function getAllProvidersSummary(): Promise<ProviderSummary[]> {
       requiresKey: false,
       keyConfigured: defaultConfigured,
       maskedKey: defaultConfigured ? 'Server Env Key' : '',
-      status: defaultConfigured ? 'connected' : 'unavailable',
-      statusReason: defaultConfigured
-        ? 'Configured via server environment.'
-        : 'GEMINI_API_KEY is not set in server environment.',
+      status: !defaultConfigured || !defaultHealthy ? 'unavailable' : 'connected',
+      statusReason: !defaultConfigured
+        ? 'GEMINI_API_KEY is not set in Settings > Secrets.'
+        : !defaultHealthy && defaultGeminiHealth
+        ? defaultGeminiHealth.message
+        : defaultHealthMatches && defaultGeminiHealth
+        ? defaultGeminiHealth.message
+        : 'Configured via server environment.',
+      lastTestedAt: defaultHealthMatches ? defaultGeminiHealth?.testedAt : undefined,
+      lastTestOk: defaultHealthMatches ? defaultGeminiHealth?.ok : undefined,
       supportsDynamicModels: false,
       allowCustomModelId: false,
       defaultModelId: 'gemini-4-hydrogen',
@@ -1328,6 +1595,10 @@ async function withTransientRetry<T>(
 // Fallback Candidates (Strictly FREE / Default Configured — Never Paid)
 // ---------------------------------------------------------------------------
 export function isModelPaid(providerId: AiProviderId, modelId: string): boolean {
+  if (providerId === 'gemini_default') {
+    const found = GEMINI_DEFAULT_MODELS.find((m) => m.id === modelId);
+    return found ? found.isPaid : false;
+  }
   if (providerId === 'gemini_custom') {
     const found = GEMINI_CUSTOM_MODELS.find((m) => m.id === modelId);
     return found ? found.isPaid : false;
@@ -1345,16 +1616,76 @@ export function getFreeFallbackCandidates(
   excludeProviderId: AiProviderId,
   requireVision = false,
   requireBinaryMultimodal = false,
-  excludeModelId?: string
+  excludeModelId?: string,
+  requireImageGen = false,
+  failureCode?: AiProviderError['code']
 ): FallbackCandidate[] {
   const candidates: FallbackCandidate[] = [];
+  const excludeWholeProvider =
+    failureCode === 'AUTH_INVALID' ||
+    failureCode === 'NOT_CONFIGURED' ||
+    failureCode === 'QUOTA_EXHAUSTED';
+  const isProviderBlocked = (pid: AiProviderId) =>
+    excludeWholeProvider && pid === excludeProviderId;
+  const isDefaultGeminiHealthy = Boolean(getServerGeminiKey()) && !isDefaultGeminiKnownInvalid();
+
   const pushCandidate = (cand: FallbackCandidate) => {
+    if (isProviderBlocked(cand.providerId)) return;
     if (cand.providerId === excludeProviderId && cand.modelId === excludeModelId) return;
     if (candidates.some((c) => c.providerId === cand.providerId && c.modelId === cand.modelId)) return;
     candidates.push(cand);
   };
 
-  if (getServerGeminiKey()) {
+  if (requireImageGen) {
+    if (
+      !isProviderBlocked('gemini_custom') &&
+      getProviderKey('gemini_custom') &&
+      getProviderVaultMeta('gemini_custom').lastTestOk !== false
+    ) {
+      for (const m of GEMINI_IMAGE_MODELS.filter((x) => !x.isPaid)) {
+        pushCandidate({
+          providerId: 'gemini_custom',
+          providerName: 'Personal Gemini Key',
+          modelId: m.id,
+          modelName: m.name,
+          tier: m.tier,
+          capability: 'image',
+        });
+      }
+    }
+    if (!isProviderBlocked('gemini_default') && isDefaultGeminiHealthy) {
+      for (const m of GEMINI_IMAGE_MODELS.filter((x) => !x.isPaid)) {
+        pushCandidate({
+          providerId: 'gemini_default',
+          providerName: 'Default Gemini',
+          modelId: m.id,
+          modelName: m.name,
+          tier: m.tier,
+          capability: 'image',
+        });
+      }
+    }
+    for (const custom of listCustomProviders()) {
+      if (isProviderBlocked(custom.id)) continue;
+      if (custom.lastTestOk === false) continue;
+      if (custom.requiresKey && !getProviderKey(custom.id)) continue;
+      if (custom.apiFormat === 'gemini') {
+        pushCandidate({
+          providerId: custom.id,
+          providerName: custom.name,
+          modelId: GEMINI_IMAGE_MODELS[0].id,
+          modelName: GEMINI_IMAGE_MODELS[0].name,
+          tier: 'default',
+          capability: 'image',
+        });
+      }
+    }
+    return candidates.slice(0, 6);
+  }
+
+  const cap: 'text' | 'vision' = requireVision ? 'vision' : 'text';
+
+  if (!isProviderBlocked('gemini_default') && isDefaultGeminiHealthy) {
     if (excludeProviderId !== 'gemini_default' || excludeModelId !== 'gemini-3.5-flash-lite') {
       pushCandidate({
         providerId: 'gemini_default',
@@ -1362,20 +1693,26 @@ export function getFreeFallbackCandidates(
         modelId: 'gemini-3.5-flash-lite',
         modelName: 'Gemini 3.5 Flash Lite',
         tier: 'free-tier',
+        capability: cap,
       });
     }
-    if (excludeProviderId !== 'gemini_default' && excludeModelId !== 'gemini-4-hydrogen') {
+    if (excludeProviderId !== 'gemini_default' || excludeModelId !== 'gemini-4-hydrogen') {
       pushCandidate({
         providerId: 'gemini_default',
         providerName: 'Default Gemini',
         modelId: 'gemini-4-hydrogen',
         modelName: 'Gemini 4 Hydrogen',
         tier: 'default',
+        capability: cap,
       });
     }
   }
 
-  if (getProviderKey('gemini_custom')) {
+  if (
+    !isProviderBlocked('gemini_custom') &&
+    getProviderKey('gemini_custom') &&
+    getProviderVaultMeta('gemini_custom').lastTestOk !== false
+  ) {
     if (excludeProviderId !== 'gemini_custom' || excludeModelId !== 'gemini-3.5-flash-lite') {
       pushCandidate({
         providerId: 'gemini_custom',
@@ -1383,11 +1720,17 @@ export function getFreeFallbackCandidates(
         modelId: 'gemini-3.5-flash-lite',
         modelName: 'Gemini 3.5 Flash Lite',
         tier: 'free-tier',
+        capability: cap,
       });
     }
   }
 
-  if (!requireBinaryMultimodal && getProviderKey('openrouter')) {
+  if (
+    !requireBinaryMultimodal &&
+    !isProviderBlocked('openrouter') &&
+    getProviderKey('openrouter') &&
+    getProviderVaultMeta('openrouter').lastTestOk !== false
+  ) {
     if (excludeProviderId !== 'openrouter' || excludeModelId !== 'openrouter/free') {
       pushCandidate({
         providerId: 'openrouter',
@@ -1395,12 +1738,18 @@ export function getFreeFallbackCandidates(
         modelId: 'openrouter/free',
         modelName: 'OpenRouter Free Auto-Router',
         tier: 'free',
+        capability: cap,
       });
     }
   }
 
   if (!requireVision && !requireBinaryMultimodal) {
-    if (excludeProviderId !== 'groq' && getProviderKey('groq')) {
+    if (
+      !isProviderBlocked('groq') &&
+      excludeProviderId !== 'groq' &&
+      getProviderKey('groq') &&
+      getProviderVaultMeta('groq').lastTestOk !== false
+    ) {
       const groqCached = dynamicModelCache.get('groq')?.models;
       const firstModel = groqCached?.[0] || CURATED_GROQ_DEFAULTS[0];
       pushCandidate({
@@ -1409,10 +1758,16 @@ export function getFreeFallbackCandidates(
         modelId: firstModel.id,
         modelName: firstModel.name,
         tier: 'free-tier',
+        capability: 'text',
       });
     }
 
-    if (excludeProviderId !== 'cerebras' && getProviderKey('cerebras')) {
+    if (
+      !isProviderBlocked('cerebras') &&
+      excludeProviderId !== 'cerebras' &&
+      getProviderKey('cerebras') &&
+      getProviderVaultMeta('cerebras').lastTestOk !== false
+    ) {
       const cerCached = dynamicModelCache.get('cerebras')?.models;
       const firstModel = cerCached?.[0] || CURATED_CEREBRAS_DEFAULTS[0];
       pushCandidate({
@@ -1421,11 +1776,13 @@ export function getFreeFallbackCandidates(
         modelId: firstModel.id,
         modelName: firstModel.name,
         tier: 'free-tier',
+        capability: 'text',
       });
     }
   }
 
   for (const custom of listCustomProviders()) {
+    if (isProviderBlocked(custom.id)) continue;
     if (custom.id === excludeProviderId && custom.defaultModelId === excludeModelId) continue;
     if (custom.lastTestOk === false) continue;
     if (custom.requiresKey && !getProviderKey(custom.id)) continue;
@@ -1438,10 +1795,11 @@ export function getFreeFallbackCandidates(
       modelId: custom.defaultModelId,
       modelName: custom.defaultModelId,
       tier: 'default',
+      capability: cap,
     });
   }
 
-  return candidates.slice(0, 4);
+  return candidates.slice(0, 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -1644,6 +2002,12 @@ function resolveModelVisionSupport(providerId: AiProviderId, modelId: string): b
   return lower.includes('vision') || lower.includes('llama-4');
 }
 
+export function doesSelectionSupportVision(selection: AiSelectionConfig): boolean {
+  const providerId = selection.visionProviderId || selection.providerId;
+  const modelId = selection.visionModelId || selection.modelId;
+  return resolveModelVisionSupport(providerId, modelId);
+}
+
 function resolveModelJsonSupport(providerId: AiProviderId, modelId: string): boolean {
   if (providerId === 'gemini_default' || providerId === 'gemini_custom') return true;
   if (providerId === 'openrouter') {
@@ -1816,9 +2180,15 @@ async function runSingleProviderStream(
           retryable: true,
         });
       }
+      if (providerId === 'gemini_default') {
+        recordDefaultGeminiHealth(target.apiKey, true, 'Default Gemini API is reachable and ready.');
+      }
       return usage;
     } catch (err) {
       if (err instanceof AiProviderError) {
+        if (providerId === 'gemini_default' && err.code === 'AUTH_INVALID') {
+          recordDefaultGeminiHealth(target.apiKey, false, err.message);
+        }
         throw err;
       }
       if (params.signal?.aborted) {
@@ -1828,19 +2198,18 @@ async function runSingleProviderStream(
           retryable: false,
         });
       }
-      const rawMsg = err instanceof Error ? err.message : 'Gemini streaming error.';
-      const errStatus =
-        typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      if (rawMsg.toLowerCase().includes('timed out')) {
+      const classified = classifyThrownProviderError(err, target.label, keysToRedact);
+      if (providerId === 'gemini_default' && classified.code === 'AUTH_INVALID') {
+        recordDefaultGeminiHealth(target.apiKey, false, classified.message);
+      }
+      if (classified.code === 'TIMEOUT') {
         throw new AiProviderError('Gemini took too long to respond. Try Gemini 3.5 Flash Lite or retry.', {
           statusCode: 504,
           code: 'TIMEOUT',
           retryable: true,
         });
       }
-      throw classifyHttpError(errStatus, rawMsg, target.label, keysToRedact);
+      throw classified;
     } finally {
       clearTimeout(timer);
       params.signal?.removeEventListener('abort', abortListener);
@@ -2065,8 +2434,24 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
   groundingFallbackReason?: string;
   usedFallback?: { fromProvider: AiProviderId; fromModel: string; toProvider: AiProviderId; toModel: string; reason: string };
 }> {
-  const { providerId, modelId, fallbackMode } = params.selection;
+  const hasImages = params.attachments.some((a) => a.mimeType.startsWith('image/'));
+  const hasBinaryNonImage = params.attachments.some(
+    (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
+  );
+  const needsVision = hasImages || hasBinaryNonImage;
+
+  const { fallbackMode } = params.selection;
+  let providerId =
+    needsVision && params.selection.visionProviderId
+      ? params.selection.visionProviderId
+      : params.selection.providerId;
+  let modelId =
+    needsVision && params.selection.visionProviderId && params.selection.visionModelId
+      ? params.selection.visionModelId
+      : params.selection.modelId;
+
   const startedAt = Date.now();
+  const attemptedModels: string[] = [];
   params.onStatus?.({ providerId, modelId });
 
   let emittedAnyChunk = false;
@@ -2079,6 +2464,22 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
   };
 
   try {
+    // Verify capability before calling non-vision provider when images are attached
+    const targetCheck = resolveExecutionTarget(providerId, modelId);
+    if (hasImages && !targetCheck.supportsVision) {
+      throw new AiProviderError(
+        `The selected ${targetCheck.label} model (${modelId}) does not support image/vision input. Switch to a vision-capable model.`,
+        { statusCode: 400, code: 'UNSUPPORTED_CAPABILITY', retryable: false }
+      );
+    }
+    if (hasBinaryNonImage && targetCheck.kind !== 'gemini') {
+      throw new AiProviderError(
+        `The selected ${targetCheck.label} model does not support binary document/media files. Switch to Gemini.`,
+        { statusCode: 400, code: 'UNSUPPORTED_CAPABILITY', retryable: false }
+      );
+    }
+
+    attemptedModels.push(`${providerId}:${modelId}`);
     const usage = await withProviderConcurrencyLimit(providerId, () =>
       withTransientRetry(
         () => runSingleProviderStream(providerId, modelId, wrappedParams),
@@ -2097,11 +2498,7 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
     const primaryErr =
       err instanceof AiProviderError
         ? err
-        : new AiProviderError(err instanceof Error ? err.message : 'Streaming failed.', {
-            statusCode: 500,
-            code: 'UPSTREAM_ERROR',
-            retryable: false,
-          });
+        : classifyThrownProviderError(err, providerId);
 
     // If Live Web Search grounding hit quota/rate-limit or is unsupported on this key, retry without grounding first
     if (
@@ -2122,10 +2519,19 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
           note: groundingReason,
         });
         const usage = await withProviderConcurrencyLimit(providerId, () =>
-          runSingleProviderStream(providerId, modelId, {
-            ...wrappedParams,
-            useSearchGrounding: false,
-          })
+          withTransientRetry(
+            () =>
+              runSingleProviderStream(providerId, modelId, {
+                ...wrappedParams,
+                useSearchGrounding: false,
+              }),
+            {
+              maxRetries: 1,
+              baseDelayMs: 400,
+              signal: params.signal,
+              canRetry: (e) => !emittedAnyChunk && e instanceof AiProviderError && e.retryable,
+            }
+          )
         );
         logProviderOutcome({ kind: 'chat', providerId, modelId, outcome: 'fallback', code: 'GROUNDING_BYPASS', latencyMs: Date.now() - startedAt });
         return {
@@ -2146,22 +2552,23 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
       }
     }
 
-    const hasImages = params.attachments.some((a) => a.mimeType.startsWith('image/'));
-    const hasBinaryNonImage = params.attachments.some(
-      (a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/')
-    );
     const canTryFallback =
       !emittedAnyChunk &&
       !params.signal?.aborted &&
-      fallbackMode === 'auto_free' &&
-      (primaryErr.retryable ||
-        primaryErr.code === 'QUOTA_EXHAUSTED' ||
-        primaryErr.code === 'UNSUPPORTED_CAPABILITY');
+      fallbackMode === 'auto_free';
 
     if (canTryFallback) {
-      const candidates = getFreeFallbackCandidates(providerId, hasImages, hasBinaryNonImage, modelId);
+      const candidates = getFreeFallbackCandidates(
+        providerId,
+        hasImages,
+        hasBinaryNonImage,
+        modelId,
+        false,
+        primaryErr.code
+      );
       for (const cand of candidates) {
         if (isModelPaid(cand.providerId, cand.modelId)) continue;
+        attemptedModels.push(`${cand.providerId}:${cand.modelId}`);
         try {
           params.onStatus?.({
             providerId: cand.providerId,
@@ -2169,10 +2576,19 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
             note: `Switched from ${providerId} after: ${primaryErr.message}`,
           });
           const usage = await withProviderConcurrencyLimit(cand.providerId, () =>
-            runSingleProviderStream(cand.providerId, cand.modelId, {
-              ...wrappedParams,
-              useSearchGrounding: false,
-            })
+            withTransientRetry(
+              () =>
+                runSingleProviderStream(cand.providerId, cand.modelId, {
+                  ...wrappedParams,
+                  useSearchGrounding: false,
+                }),
+              {
+                maxRetries: 1,
+                baseDelayMs: 400,
+                signal: params.signal,
+                canRetry: (e) => !emittedAnyChunk && e instanceof AiProviderError && e.retryable,
+              }
+            )
           );
           logProviderOutcome({ kind: 'chat', providerId: cand.providerId, modelId: cand.modelId, outcome: 'fallback', code: primaryErr.code, latencyMs: Date.now() - startedAt });
           return {
@@ -2194,7 +2610,13 @@ export async function executeStreamingChat(params: StreamChatParams): Promise<{
     }
 
     logProviderOutcome({ kind: 'chat', providerId, modelId, outcome: 'error', code: primaryErr.code, latencyMs: Date.now() - startedAt });
-    throw primaryErr;
+    throw new AiProviderError(primaryErr.message, {
+      statusCode: primaryErr.statusCode,
+      code: primaryErr.code,
+      retryable: primaryErr.retryable,
+      retryAfterMs: primaryErr.retryAfterMs,
+      attemptedModels,
+    });
   }
 }
 
@@ -2210,6 +2632,7 @@ export interface StructuredGenParams {
   jsonExampleShape: string;
   useSearchGrounding?: boolean;
   refererUrl?: string;
+  signal?: AbortSignal;
   validateAndNormalize?: (raw: unknown) => Record<string, unknown>;
 }
 
@@ -2404,6 +2827,8 @@ async function runSingleStructuredGeneration(
 
     const timeoutController = new AbortController();
     const timer = setTimeout(() => timeoutController.abort(new Error('Gemini generation timed out')), 55000);
+    const abortListener = () => timeoutController.abort(params.signal?.reason);
+    params.signal?.addEventListener('abort', abortListener, { once: true });
 
     try {
       const response = await ai.models.generateContent({
@@ -2442,29 +2867,42 @@ async function runSingleStructuredGeneration(
 
       const parsed = extractJsonObject(rawText, label);
       const normalized = params.validateAndNormalize ? params.validateAndNormalize(parsed) : parsed;
+      if (providerId === 'gemini_default') {
+        recordDefaultGeminiHealth(target.apiKey, true, 'Default Gemini API is reachable and ready.');
+      }
       return {
         data: normalized,
         sources: Array.from(collectedSources.values()),
       };
     } catch (err) {
       if (err instanceof AiProviderError) {
+        if (providerId === 'gemini_default' && err.code === 'AUTH_INVALID') {
+          recordDefaultGeminiHealth(target.apiKey, false, err.message);
+        }
         throw err;
       }
-      const rawMsg = err instanceof Error ? err.message : 'Gemini JSON generation failed.';
-      const errStatus =
-        typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : 500;
-      if (rawMsg.toLowerCase().includes('timed out')) {
+      if (params.signal?.aborted) {
+        throw new AiProviderError('Generation cancelled by user.', {
+          statusCode: 499,
+          code: 'TIMEOUT',
+          retryable: false,
+        });
+      }
+      const classified = classifyThrownProviderError(err, label, keysToRedact);
+      if (providerId === 'gemini_default' && classified.code === 'AUTH_INVALID') {
+        recordDefaultGeminiHealth(target.apiKey, false, classified.message);
+      }
+      if (classified.code === 'TIMEOUT') {
         throw new AiProviderError('Request timed out waiting for Gemini.', {
           statusCode: 504,
           code: 'TIMEOUT',
           retryable: true,
         });
       }
-      throw classifyHttpError(errStatus, rawMsg, label, keysToRedact);
+      throw classified;
     } finally {
       clearTimeout(timer);
+      params.signal?.removeEventListener('abort', abortListener);
     }
   }
 
@@ -2502,9 +2940,17 @@ async function runSingleStructuredGeneration(
             ...(includeResponseFormat ? { response_format: { type: 'json_object' } } : {}),
           }),
         },
-        45000
+        45000,
+        params.signal
       );
     } catch (err) {
+      if (params.signal?.aborted) {
+        throw new AiProviderError('Generation cancelled by user.', {
+          statusCode: 499,
+          code: 'TIMEOUT',
+          retryable: false,
+        });
+      }
       const msg = err instanceof Error ? err.message : 'Network error';
       if (msg.toLowerCase().includes('timed out')) {
         throw new AiProviderError(`${label} structured generation timed out.`, {
@@ -2596,7 +3042,23 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
     };
   };
 }> {
-  const { providerId, modelId, fallbackMode } = params.selection;
+  const requireVision = Boolean(params.attachments?.some((a) => a.mimeType.startsWith('image/')));
+  const requireBinaryNonImage = Boolean(
+    params.attachments?.some((a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/'))
+  );
+
+  const { fallbackMode } = params.selection;
+  const providerId =
+    (requireVision || requireBinaryNonImage) && params.selection.visionProviderId
+      ? params.selection.visionProviderId
+      : params.selection.providerId;
+  const modelId =
+    (requireVision || requireBinaryNonImage) &&
+    params.selection.visionProviderId &&
+    params.selection.visionModelId
+      ? params.selection.visionModelId
+      : params.selection.modelId;
+
   const sig = buildRequestSignature({
     providerId,
     modelId,
@@ -2608,21 +3070,62 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
 
   const existingInFlight = inFlightStructuredRequests.get(sig);
   if (existingInFlight) {
-    return (await existingInFlight) as ReturnType<typeof executeStructuredGeneration>;
+    if (!params.signal) {
+      return (await existingInFlight) as ReturnType<typeof executeStructuredGeneration>;
+    }
+    return (await Promise.race([
+      existingInFlight,
+      new Promise<never>((_, reject) => {
+        if (params.signal?.aborted) {
+          reject(
+            new AiProviderError('Generation cancelled by user.', {
+              statusCode: 499,
+              code: 'TIMEOUT',
+              retryable: false,
+            })
+          );
+          return;
+        }
+        params.signal?.addEventListener(
+          'abort',
+          () =>
+            reject(
+              new AiProviderError('Generation cancelled by user.', {
+                statusCode: 499,
+                code: 'TIMEOUT',
+                retryable: false,
+              })
+            ),
+          { once: true }
+        );
+      }),
+    ])) as ReturnType<typeof executeStructuredGeneration>;
   }
 
-  const requireVision = Boolean(params.attachments?.some((a) => a.mimeType.startsWith('image/')));
-  const requireBinaryNonImage = Boolean(
-    params.attachments?.some((a) => Boolean(a.base64Data) && !a.mimeType.startsWith('image/'))
-  );
   const startedAt = Date.now();
+  const attemptedModels: string[] = [];
 
   const runPromise = (async () => {
     try {
+      const targetCheck = resolveExecutionTarget(providerId, modelId);
+      if (requireVision && !targetCheck.supportsVision) {
+        throw new AiProviderError(
+          `The selected ${targetCheck.label} model (${modelId}) does not support vision/image inputs. Switch to a vision-capable model.`,
+          { statusCode: 400, code: 'UNSUPPORTED_CAPABILITY', retryable: false }
+        );
+      }
+      if (requireBinaryNonImage && targetCheck.kind !== 'gemini') {
+        throw new AiProviderError(
+          `The selected ${targetCheck.label} model does not support binary document/media attachments. Switch to Gemini.`,
+          { statusCode: 400, code: 'UNSUPPORTED_CAPABILITY', retryable: false }
+        );
+      }
+
+      attemptedModels.push(`${providerId}:${modelId}`);
       const result = await withProviderConcurrencyLimit(providerId, () =>
         withTransientRetry(
           () => runSingleStructuredGeneration(providerId, modelId, params),
-          { maxRetries: 2, baseDelayMs: 500 }
+          { maxRetries: 2, baseDelayMs: 500, signal: params.signal }
         )
       );
       logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'ok', latencyMs: Date.now() - startedAt });
@@ -2636,15 +3139,12 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
       const primaryErr =
         err instanceof AiProviderError
           ? err
-          : new AiProviderError(err instanceof Error ? err.message : 'Generation failed.', {
-              statusCode: 500,
-              code: 'UPSTREAM_ERROR',
-              retryable: false,
-            });
+          : classifyThrownProviderError(err, providerId);
 
       // If Search Grounding hit quota/rate-limit or is unsupported, retry cleanly without grounding on the same model
       if (
         params.useSearchGrounding &&
+        !params.signal?.aborted &&
         (primaryErr.code === 'RATE_LIMIT' ||
           primaryErr.code === 'QUOTA_EXHAUSTED' ||
           primaryErr.code === 'UNSUPPORTED_CAPABILITY' ||
@@ -2654,10 +3154,14 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
           'Live Google Search grounding quota is unavailable on this API key; generated structured output without live web citations.';
         try {
           const result = await withProviderConcurrencyLimit(providerId, () =>
-            runSingleStructuredGeneration(providerId, modelId, {
-              ...params,
-              useSearchGrounding: false,
-            })
+            withTransientRetry(
+              () =>
+                runSingleStructuredGeneration(providerId, modelId, {
+                  ...params,
+                  useSearchGrounding: false,
+                }),
+              { maxRetries: 1, baseDelayMs: 400, signal: params.signal }
+            )
           );
           logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'fallback', code: 'GROUNDING_BYPASS', latencyMs: Date.now() - startedAt });
           return {
@@ -2677,24 +3181,29 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
 
       if (
         fallbackMode === 'auto_free' &&
-        (primaryErr.retryable ||
-          primaryErr.code === 'QUOTA_EXHAUSTED' ||
-          primaryErr.code === 'UNSUPPORTED_CAPABILITY')
+        !params.signal?.aborted
       ) {
         const candidates = getFreeFallbackCandidates(
           providerId,
           requireVision,
           requireBinaryNonImage,
-          modelId
+          modelId,
+          false,
+          primaryErr.code
         );
         for (const cand of candidates) {
           if (isModelPaid(cand.providerId, cand.modelId)) continue;
+          attemptedModels.push(`${cand.providerId}:${cand.modelId}`);
           try {
             const result = await withProviderConcurrencyLimit(cand.providerId, () =>
-              runSingleStructuredGeneration(cand.providerId, cand.modelId, {
-                ...params,
-                useSearchGrounding: false,
-              })
+              withTransientRetry(
+                () =>
+                  runSingleStructuredGeneration(cand.providerId, cand.modelId, {
+                    ...params,
+                    useSearchGrounding: false,
+                  }),
+                { maxRetries: 1, baseDelayMs: 400, signal: params.signal }
+              )
             );
             logProviderOutcome({ kind: 'structured', providerId: cand.providerId, modelId: cand.modelId, outcome: 'fallback', code: primaryErr.code, latencyMs: Date.now() - startedAt });
             return {
@@ -2720,7 +3229,13 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
       }
 
       logProviderOutcome({ kind: 'structured', providerId, modelId, outcome: 'error', code: primaryErr.code, latencyMs: Date.now() - startedAt });
-      throw primaryErr;
+      throw new AiProviderError(primaryErr.message, {
+        statusCode: primaryErr.statusCode,
+        code: primaryErr.code,
+        retryable: primaryErr.retryable,
+        retryAfterMs: primaryErr.retryAfterMs,
+        attemptedModels,
+      });
     }
   })();
 
@@ -2734,10 +3249,33 @@ export async function executeStructuredGeneration(params: StructuredGenParams): 
   }
 }
 
-const IMAGE_GENERATION_MODEL_CANDIDATES = [
+export const IMAGE_GENERATION_MODEL_CANDIDATES = [
   'gemini-3.1-flash-lite-image',
-  'gemini-2.5-flash-image',
+  'gemini-nano-banana-3',
+  'gemini-3-pro-image',
 ] as const;
+
+export interface ImageGenerationOutcome {
+  generated: boolean;
+  imageDataUrl?: string;
+  mimeType?: string;
+  modelId: string;
+  providerId?: AiProviderId;
+  attemptedModels: string[];
+  fallbackLevel: 1 | 2 | 3 | 4;
+  assetLabel:
+    | 'AI-generated image'
+    | 'Editable HTML/CSS preview'
+    | 'SVG-generated design'
+    | 'Text-only creative concept';
+  errorCode?: string;
+  retryAfterSec?: number;
+  canRetry?: boolean;
+  fallbackCandidates?: FallbackCandidate[];
+  unavailableReason?: string;
+}
+
+const inFlightImageRequests = new Map<string, Promise<ImageGenerationOutcome>>();
 
 export async function generateCreativeImage(params: {
   selection: AiSelectionConfig;
@@ -2745,146 +3283,336 @@ export async function generateCreativeImage(params: {
   aspectRatio?: '1:1' | '4:5' | '9:16' | '16:9' | '2:3';
   referenceImageBase64?: string;
   referenceImageMimeType?: string;
-}): Promise<{
-  generated: boolean;
-  imageDataUrl?: string;
-  mimeType?: string;
-  modelId: string;
-  providerId?: AiProviderId;
-  attemptedModels: string[];
-  errorCode?: string;
-  unavailableReason?: string;
-}> {
-  const startedAt = Date.now();
-  // Collect unique Gemini-compatible targets in priority order
-  const candidateProviders: AiProviderId[] = [];
-  const pushProvider = (pid: AiProviderId) => {
-    if (candidateProviders.includes(pid)) return;
-    try {
-      const t = resolveExecutionTarget(pid, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
-      if (t.kind === 'gemini') candidateProviders.push(pid);
-    } catch {
-      // Skip unconfigured provider
-    }
-  };
-
-  if (
-    params.selection.providerId === 'gemini_custom' ||
-    params.selection.providerId === 'gemini_default' ||
-    isCustomProviderId(params.selection.providerId)
-  ) {
-    pushProvider(params.selection.providerId);
-  }
-  if (params.selection.fallbackMode !== 'off') {
-    pushProvider('gemini_custom');
-    pushProvider('gemini_default');
-  }
-
-  if (candidateProviders.length === 0) {
-    return {
-      generated: false,
-      modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
-      attemptedModels: [],
-      errorCode: 'NOT_CONFIGURED',
-      unavailableReason:
-        'No Gemini API key is configured for AI image generation. Showing interactive HTML/CSS & SVG preview instead.',
-    };
-  }
-
+  signal?: AbortSignal;
+}): Promise<ImageGenerationOutcome> {
   const aspectRatio = params.aspectRatio || '1:1';
-  const attemptedModels: string[] = [];
-  let lastErrorCode = 'UPSTREAM_ERROR';
-  let lastReason = 'AI image generation is unavailable right now.';
+  const prefProvider = params.selection.imageProviderId || params.selection.providerId;
+  const prefModel = params.selection.imageModelId || '';
+  const hasRef = Boolean(params.referenceImageBase64 && params.referenceImageMimeType);
 
-  for (const providerId of candidateProviders) {
-    const target = resolveExecutionTarget(providerId, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
-    const ai = getCachedGeminiClient(target.apiKey, target.baseUrl);
-    const parts: Part[] = [];
-    if (params.referenceImageBase64 && params.referenceImageMimeType) {
-      parts.push({
-        inlineData: {
-          data: params.referenceImageBase64,
-          mimeType: params.referenceImageMimeType,
-        },
-      });
-    }
-    parts.push({ text: params.prompt });
+  const imgSig = crypto
+    .createHash('sha256')
+    .update(
+      `img::${prefProvider}::${prefModel}::${params.selection.fallbackMode}::${aspectRatio}::${params.prompt}::${params.referenceImageBase64?.length || 0}`
+    )
+    .digest('hex');
 
-    for (const imageModelId of IMAGE_GENERATION_MODEL_CANDIDATES) {
-      attemptedModels.push(`${providerId}:${imageModelId}`);
-      const timeoutController = new AbortController();
-      const timer = setTimeout(() => timeoutController.abort(new Error('Image generation timed out')), 35000);
+  const existing = inFlightImageRequests.get(imgSig);
+  if (existing) {
+    return await existing;
+  }
+
+  const runPromise = (async (): Promise<ImageGenerationOutcome> => {
+    const startedAt = Date.now();
+    const candidateProviders: AiProviderId[] = [];
+    const pushProvider = (pid: AiProviderId, isPrimarySelection = false) => {
+      if (candidateProviders.includes(pid)) return;
+      if (pid === 'gemini_default' && !isPrimarySelection && isDefaultGeminiKnownInvalid()) {
+        return;
+      }
       try {
-        const response = await withProviderConcurrencyLimit(`img:${providerId}`, () =>
-          ai.models.generateContent({
-            model: imageModelId,
-            contents: { parts },
-            config: {
-              abortSignal: timeoutController.signal,
-              imageConfig: {
-                aspectRatio,
-              },
-            },
-          })
-        );
+        const t = resolveExecutionTarget(pid, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
+        if (t.kind === 'gemini') {
+          candidateProviders.push(pid);
+        } else if (t.kind === 'openai_compatible' && isCustomProviderId(pid)) {
+          const custom = getCustomProvider(pid);
+          if (custom && /(image|dall-e|flux|imagen|sdxl)/i.test(custom.defaultModelId)) {
+            candidateProviders.push(pid);
+          }
+        }
+      } catch {
+        // Skip unconfigured provider
+      }
+    };
 
-        const respParts = response.candidates?.[0]?.content?.parts || [];
-        for (const part of respParts) {
-          if ((part as { thought?: boolean }).thought) continue;
-          if (part.inlineData?.data) {
-            const mime = part.inlineData.mimeType || 'image/png';
-            logProviderOutcome({ kind: 'image', providerId, modelId: imageModelId, outcome: 'ok', latencyMs: Date.now() - startedAt });
-            return {
-              generated: true,
-              imageDataUrl: `data:${mime};base64,${part.inlineData.data}`,
-              mimeType: mime,
-              modelId: imageModelId,
-              providerId,
-              attemptedModels,
-            };
-          }
-        }
-        lastErrorCode = 'UPSTREAM_ERROR';
-        lastReason = `${imageModelId} completed without returning image bytes on ${target.label}.`;
-      } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : 'Image generation failed.';
-        const errStatus =
-          typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status: unknown }).status === 'number'
-            ? (err as { status: number }).status
-            : 500;
-        const classified = classifyHttpError(errStatus, rawMsg, target.label, target.apiKey ? [target.apiKey] : []);
-        lastErrorCode = classified.code;
-        if (classified.code === 'QUOTA_EXHAUSTED' || classified.code === 'RATE_LIMIT') {
-          lastReason = `${target.label} image generation (${imageModelId}) quota is exhausted or rate-limited.`;
-          // If billing/project quota is exhausted on this provider key, skip other image models on the same exhausted key
-          if (classified.code === 'QUOTA_EXHAUSTED') {
-            clearTimeout(timer);
-            break;
-          }
-        } else {
-          lastReason = classified.message;
-        }
-      } finally {
-        clearTimeout(timer);
+    if (
+      prefProvider === 'gemini_custom' ||
+      prefProvider === 'gemini_default' ||
+      isCustomProviderId(prefProvider)
+    ) {
+      pushProvider(prefProvider, true);
+    }
+    if (params.selection.fallbackMode !== 'off') {
+      pushProvider('gemini_custom');
+      pushProvider('gemini_default');
+      for (const custom of listCustomProviders()) {
+        pushProvider(custom.id);
       }
     }
+
+    if (candidateProviders.length === 0) {
+      return {
+        generated: false,
+        modelId: prefModel || IMAGE_GENERATION_MODEL_CANDIDATES[0],
+        attemptedModels: [],
+        fallbackLevel: hasRef ? 3 : 2,
+        assetLabel: 'Editable HTML/CSS preview',
+        errorCode: 'NOT_CONFIGURED',
+        canRetry: false,
+        fallbackCandidates: getFreeFallbackCandidates(prefProvider, false, false, prefModel, true, 'NOT_CONFIGURED'),
+        unavailableReason:
+          'No Gemini image-generation API key is configured on the server. Using local Editable HTML/CSS & SVG preview instead.',
+      };
+    }
+
+    const attemptedModels: string[] = [];
+    let lastErrorCode = 'UPSTREAM_ERROR';
+    let lastReason = 'AI image generation is unavailable right now.';
+    let lastRetryAfterSec: number | undefined;
+
+    for (const providerId of candidateProviders) {
+      if (params.signal?.aborted) break;
+
+      const target = resolveExecutionTarget(providerId, IMAGE_GENERATION_MODEL_CANDIDATES[0]);
+
+      // Support custom OpenAI-compatible image endpoints if explicitly configured
+      if (target.kind === 'openai_compatible') {
+        const customModel =
+          prefProvider === providerId && prefModel
+            ? prefModel
+            : isCustomProviderId(providerId)
+            ? getCustomProvider(providerId)?.defaultModelId || 'gpt-image-1'
+            : 'gpt-image-1';
+        attemptedModels.push(`${providerId}:${customModel}`);
+        try {
+          const sizeMap: Record<string, string> = {
+            '1:1': '1024x1024',
+            '4:5': '1024x1280',
+            '2:3': '1024x1536',
+            '9:16': '1024x1792',
+            '16:9': '1792x1024',
+          };
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (target.apiKey) headers.Authorization = `Bearer ${target.apiKey}`;
+          const payload = await withProviderConcurrencyLimit(`img:${providerId}`, () =>
+            withTransientRetry(
+              async () => {
+                const res = await fetchWithTimeout(
+                  `${target.baseUrl}/images/generations`,
+                  {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                      model: customModel,
+                      prompt: params.prompt,
+                      size: sizeMap[aspectRatio] || '1024x1024',
+                      response_format: 'b64_json',
+                    }),
+                  },
+                  35000,
+                  params.signal
+                );
+                return safeReadJsonResponse<{ data?: Array<{ b64_json?: string; url?: string }> }>(
+                  res,
+                  target.label,
+                  target.apiKey ? [target.apiKey] : []
+                );
+              },
+              {
+                maxRetries: 1,
+                baseDelayMs: 600,
+                signal: params.signal,
+                canRetry: (err) => err instanceof AiProviderError && err.retryable,
+              }
+            )
+          );
+          const b64 = payload.data?.[0]?.b64_json;
+          if (b64) {
+            logProviderOutcome({ kind: 'image', providerId, modelId: customModel, outcome: 'ok', latencyMs: Date.now() - startedAt });
+            return {
+              generated: true,
+              imageDataUrl: `data:image/png;base64,${b64}`,
+              mimeType: 'image/png',
+              modelId: customModel,
+              providerId,
+              attemptedModels,
+              fallbackLevel: 1,
+              assetLabel: 'AI-generated image',
+            };
+          }
+        } catch (err) {
+          const classified = classifyThrownProviderError(err, target.label, target.apiKey ? [target.apiKey] : []);
+          lastErrorCode = classified.code;
+          lastReason = classified.message;
+          if (classified.retryAfterMs) lastRetryAfterSec = Math.ceil(classified.retryAfterMs / 1000);
+          continue;
+        }
+        continue;
+      }
+
+      const ai = getCachedGeminiClient(target.apiKey, target.baseUrl);
+      const parts: Part[] = [];
+      if (params.referenceImageBase64 && params.referenceImageMimeType) {
+        parts.push({
+          inlineData: {
+            data: params.referenceImageBase64,
+            mimeType: params.referenceImageMimeType,
+          },
+        });
+      }
+      parts.push({ text: params.prompt });
+
+      // Build ordered list of image models for this provider
+      const modelQueue: string[] = [];
+      if (
+        prefModel &&
+        (GEMINI_IMAGE_MODELS.some((m) => m.id === prefModel) || /image|imagen|banana/i.test(prefModel))
+      ) {
+        modelQueue.push(prefModel);
+      }
+      const allowPaidPro = providerId === 'gemini_custom' || prefModel === 'gemini-3-pro-image';
+      if (params.selection.fallbackMode !== 'off' || modelQueue.length === 0) {
+        for (const candModel of IMAGE_GENERATION_MODEL_CANDIDATES) {
+          if (candModel === 'gemini-3-pro-image' && !allowPaidPro) continue;
+          if (!modelQueue.includes(candModel)) modelQueue.push(candModel);
+        }
+      }
+
+      for (const imageModelId of modelQueue) {
+        if (params.signal?.aborted) break;
+        attemptedModels.push(`${providerId}:${imageModelId}`);
+
+        try {
+          const response = await withProviderConcurrencyLimit(`img:${providerId}`, () =>
+            withTransientRetry(
+              async () => {
+                const timeoutController = new AbortController();
+                const timer = setTimeout(
+                  () => timeoutController.abort(new Error('Image generation timed out')),
+                  35000
+                );
+                const abortListener = () => timeoutController.abort(params.signal?.reason);
+                params.signal?.addEventListener('abort', abortListener, { once: true });
+                try {
+                  return await ai.models.generateContent({
+                    model: imageModelId,
+                    contents: { parts },
+                    config: {
+                      abortSignal: timeoutController.signal,
+                      imageConfig: {
+                        aspectRatio,
+                      },
+                    },
+                  });
+                } catch (sdkErr) {
+                  throw classifyThrownProviderError(
+                    sdkErr,
+                    target.label,
+                    target.apiKey ? [target.apiKey] : []
+                  );
+                } finally {
+                  clearTimeout(timer);
+                  params.signal?.removeEventListener('abort', abortListener);
+                }
+              },
+              {
+                maxRetries: 1,
+                baseDelayMs: 600,
+                signal: params.signal,
+                canRetry: (err) => err instanceof AiProviderError && err.retryable,
+              }
+            )
+          );
+
+          const respParts = response.candidates?.[0]?.content?.parts || [];
+          for (const part of respParts) {
+            if ((part as { thought?: boolean }).thought) continue;
+            if (part.inlineData?.data) {
+              const mime = part.inlineData.mimeType || 'image/png';
+              if (providerId === 'gemini_default') {
+                recordDefaultGeminiHealth(target.apiKey, true, 'Default Gemini API is reachable and ready.');
+              }
+              logProviderOutcome({
+                kind: 'image',
+                providerId,
+                modelId: imageModelId,
+                outcome: attemptedModels.length > 1 ? 'fallback' : 'ok',
+                latencyMs: Date.now() - startedAt,
+              });
+              return {
+                generated: true,
+                imageDataUrl: `data:${mime};base64,${part.inlineData.data}`,
+                mimeType: mime,
+                modelId: imageModelId,
+                providerId,
+                attemptedModels,
+                fallbackLevel: 1,
+                assetLabel: 'AI-generated image',
+              };
+            }
+          }
+          lastErrorCode = 'UPSTREAM_ERROR';
+          lastReason = `${imageModelId} completed without returning image bytes on ${target.label}.`;
+        } catch (err) {
+          const classified = classifyThrownProviderError(
+            err,
+            target.label,
+            target.apiKey ? [target.apiKey] : []
+          );
+          lastErrorCode = classified.code;
+          if (providerId === 'gemini_default' && classified.code === 'AUTH_INVALID') {
+            recordDefaultGeminiHealth(target.apiKey, false, classified.message);
+          }
+          if (classified.retryAfterMs) {
+            lastRetryAfterSec = Math.ceil(classified.retryAfterMs / 1000);
+          }
+          if (classified.code === 'QUOTA_EXHAUSTED' || classified.code === 'AUTH_INVALID') {
+            lastReason = classified.message;
+            // Skip other image models on the exact same invalid or exhausted provider key
+            break;
+          }
+          if (classified.code === 'RATE_LIMIT') {
+            lastReason = `${target.label} image model (${imageModelId}) hit rate limits (HTTP 429).`;
+          } else {
+            lastReason = classified.message;
+          }
+        }
+      }
+    }
+
+    logProviderOutcome({
+      kind: 'image',
+      providerId: candidateProviders[0],
+      modelId: prefModel || IMAGE_GENERATION_MODEL_CANDIDATES[0],
+      outcome: 'error',
+      code: lastErrorCode,
+      latencyMs: Date.now() - startedAt,
+    });
+
+    const canRetry =
+      lastErrorCode === 'RATE_LIMIT' ||
+      lastErrorCode === 'UNAVAILABLE' ||
+      lastErrorCode === 'TIMEOUT' ||
+      lastErrorCode === 'UPSTREAM_ERROR';
+
+    return {
+      generated: false,
+      modelId: prefModel || IMAGE_GENERATION_MODEL_CANDIDATES[0],
+      providerId: candidateProviders[0],
+      attemptedModels,
+      fallbackLevel: hasRef ? 3 : 2,
+      assetLabel: 'Editable HTML/CSS preview',
+      errorCode: lastErrorCode,
+      ...(lastRetryAfterSec ? { retryAfterSec: lastRetryAfterSec } : {}),
+      canRetry,
+      fallbackCandidates: getFreeFallbackCandidates(
+        candidateProviders[0],
+        false,
+        false,
+        prefModel || IMAGE_GENERATION_MODEL_CANDIDATES[0],
+        true,
+        lastErrorCode as AiProviderError['code']
+      ),
+      unavailableReason: `${lastReason} Switching safely to local Editable HTML/CSS & SVG preview.`,
+    };
+  })();
+
+  inFlightImageRequests.set(imgSig, runPromise);
+  try {
+    return await runPromise;
+  } finally {
+    if (inFlightImageRequests.get(imgSig) === runPromise) {
+      inFlightImageRequests.delete(imgSig);
+    }
   }
-
-  logProviderOutcome({
-    kind: 'image',
-    providerId: candidateProviders[0],
-    modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
-    outcome: 'error',
-    code: lastErrorCode,
-    latencyMs: Date.now() - startedAt,
-  });
-
-  return {
-    generated: false,
-    modelId: IMAGE_GENERATION_MODEL_CANDIDATES[0],
-    providerId: candidateProviders[0],
-    attemptedModels,
-    errorCode: lastErrorCode,
-    unavailableReason: `${lastReason} Showing editable HTML/CSS & SVG preview instead.`,
-  };
 }

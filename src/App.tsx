@@ -441,11 +441,16 @@ export default function App() {
     [providers, aiConfig.providerId]
   );
 
+  const isUsingLocalRuleFallback =
+    activeProviderSummary?.id === 'gemini_default' &&
+    activeProviderSummary?.status === 'unavailable';
+
   const activeModelLabel = useMemo(() => {
+    if (isUsingLocalRuleFallback) return 'Local Rule Nodes · Active';
     if (!activeProviderSummary) return `Default Gemini · ${aiConfig.modelId}`;
     const m = activeProviderSummary.models.find((x) => x.id === aiConfig.modelId);
     return `${activeProviderSummary.name} · ${m?.name || aiConfig.modelId}`;
-  }, [activeProviderSummary, aiConfig.modelId]);
+  }, [activeProviderSummary, aiConfig.modelId, isUsingLocalRuleFallback]);
 
   const formatAnalyticsSummaryForScope = useCallback(
     (
@@ -689,7 +694,11 @@ export default function App() {
             brandName={activeBrand?.name || null}
             theme={theme}
             aiModelLabel={activeModelLabel}
-            aiStatus={activeProviderSummary?.status || 'connected'}
+            aiStatus={
+              isUsingLocalRuleFallback
+                ? 'local_fallback'
+                : activeProviderSummary?.status || 'connected'
+            }
             onOpenProviders={() => {
               refreshProviders();
               setProvidersModalOpen(true);
@@ -767,6 +776,11 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      onUpdateAiConfig={setAiConfig}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       mode={platformIntelMode}
                       onChangeMode={setPlatformIntelMode}
                       focusedPlatform={focusedPlatform}
@@ -814,6 +828,11 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      onUpdateAiConfig={setAiConfig}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       audits={scopedVisualAudits}
                       onSaveAudit={(rec) =>
                         setVisualAudits((prev) => [{ ...rec, brandId: effectiveScopeId }, ...prev])
@@ -831,6 +850,11 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      onUpdateAiConfig={setAiConfig}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       analyticsContext={latestAnalyticsContext}
                       savedDrafts={scopedDrafts}
                       onSaveDraft={(draft) =>
@@ -856,6 +880,11 @@ export default function App() {
                       brand={activeBrand}
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
+                      onUpdateAiConfig={setAiConfig}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       calendars={scopedCalendars}
                       reports={scopedReports}
                       prefillFocus={calendarPrefill}
@@ -879,6 +908,10 @@ export default function App() {
                       scopeId={effectiveScopeId}
                       aiConfig={aiConfig}
                       onUpdateAiConfig={setAiConfig}
+                      onOpenProviders={() => {
+                        refreshProviders();
+                        setProvidersModalOpen(true);
+                      }}
                       reports={scopedReports}
                       labState={analyticsLabPrefs[effectiveScopeId]}
                       onUpdateLabState={(next) =>

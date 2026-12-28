@@ -32,6 +32,7 @@ import {
   AnalyticsRow,
   BrandProfile,
   DatasetColumnKey,
+  FallbackCandidate,
   SocialPlatform,
 } from '../types/bloom';
 import {
@@ -48,8 +49,9 @@ import {
 } from '../utils/csvAnalytics';
 import { BloomCore } from './BloomCore';
 import { getPlatformHex, PlatformIcon } from './PlatformIcon';
-import { safeFetchJson } from '../utils/safeApi';
+import { SafeApiError, safeFetchJson } from '../utils/safeApi';
 import { CsvAiPromptPanel } from './CsvAiPromptPanel';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
 import { CSV_FILE_ACCEPT } from '../utils/fileHelpers';
 
 interface AnalyticsViewProps {
@@ -57,6 +59,7 @@ interface AnalyticsViewProps {
   scopeId: string;
   aiConfig?: AiSelectionConfig;
   onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenProviders?: () => void;
   reports: AnalyticsReport[];
   labState?: AnalyticsLabWorkspaceState;
   onUpdateLabState?: (next: AnalyticsLabWorkspaceState) => void;
@@ -201,6 +204,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   scopeId,
   aiConfig,
   onUpdateAiConfig,
+  onOpenProviders,
   reports,
   labState,
   onUpdateLabState,
@@ -262,6 +266,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [aiWarning, setAiWarning] = useState('');
+  const [aiWarningError, setAiWarningError] = useState<SafeApiError | null>(null);
 
   // Column mapping modal & raw CSV cache per fileId
   const rawCsvCacheRef = useRef<Record<string, string>>({});
@@ -724,6 +729,8 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           'Analytics AI interpretation unavailable.'
         );
       } catch (aiErr) {
+        const apiErr = aiErr instanceof SafeApiError ? aiErr : null;
+        setAiWarningError(apiErr);
         setAiWarning(
           aiErr instanceof Error
             ? `Dataset parsed & merged cleanly, but AI summary encountered an error: ${aiErr.message}`
@@ -872,10 +879,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     }
   };
 
-  const handleRefreshAiInsightsForScope = async () => {
+  const handleRefreshAiInsightsForScope = async (overrideAiConfig?: AiSelectionConfig) => {
     if (!activeReport || !rawReport || !onUpdateReport || scopedBaseData.rows.length === 0) return;
+    const effectiveAi = overrideAiConfig || aiConfig;
     setIsRefreshingAi(true);
     setAiWarning('');
+    setAiWarningError(null);
     try {
       const datasetMap: Record<string, string> = {};
       for (const f of scopedBaseData.files) {
@@ -898,7 +907,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             datasetToPlatformMapping: datasetMap,
             dataQuality: activeScopeQuality,
             brand,
-            aiConfig,
+            aiConfig: effectiveAi,
           }),
         },
         'Unable to refresh AI insights.'
@@ -908,12 +917,24 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         aiInsights: freshInsights,
       });
     } catch (err) {
+      setAiWarningError(err instanceof SafeApiError ? err : null);
       setAiWarning(
         err instanceof Error ? err.message : 'Unable to refresh AI insights for active selection.'
       );
     } finally {
       setIsRefreshingAi(false);
     }
+  };
+
+  const handleSelectAiFallback = (cand: FallbackCandidate) => {
+    if (!aiConfig || !onUpdateAiConfig) return;
+    const nextCfg: AiSelectionConfig = {
+      ...aiConfig,
+      providerId: cand.providerId,
+      modelId: cand.modelId,
+    };
+    onUpdateAiConfig(nextCfg);
+    void handleRefreshAiInsightsForScope(nextCfg);
   };
 
   const handleIngestFiles = async (
@@ -1186,7 +1207,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               : matchesAnalyticsPlatform(r.platform, tableFilter as SocialPlatform) ||
                 r.platform === tableFilter
           );
-    return [...base].sort((a, b) => b[sortBy] - a[sortBy]);
+    return [...base].sort((a, b) => {
+      if (sortBy === 'views') {
+        const expA = Math.max(a.views, a.reach, a.impressions ?? 0);
+        const expB = Math.max(b.views, b.reach, b.impressions ?? 0);
+        return expB - expA;
+      }
+      return b[sortBy] - a[sortBy];
+    });
   }, [activeReport, sortBy, tableFilter, breakdownMode, effectivePlatforms.length]);
 
   // Single-platform chart geometry (when 2+ timeline rows exist)
@@ -1727,10 +1755,23 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       )}
 
       {aiWarning && (
-        <div className="mt-4 flex items-center gap-2 rounded-xl border border-amber-300/60 bg-amber-50/75 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
-          <AlertTriangle className="h-4 w-4 shrink-0" />
-          <span>{aiWarning}</span>
-        </div>
+        <ResilientErrorBanner
+          className="mt-4"
+          title="AI summary paused — verified CSV analytics remain ready"
+          message={aiWarning}
+          code={aiWarningError?.code}
+          retryAfterSec={aiWarningError?.retryAfterSec}
+          attemptedModels={aiWarningError?.attemptedModels}
+          fallbackCandidates={aiWarningError?.fallbackCandidates}
+          onRetry={
+            rawReport && activeReport && onUpdateReport
+              ? () => void handleRefreshAiInsightsForScope()
+              : undefined
+          }
+          onSelectFallback={onUpdateAiConfig ? handleSelectAiFallback : undefined}
+          onOpenAiSettings={onOpenProviders}
+          aiConfig={aiConfig}
+        />
       )}
 
       {isAnalyzing && (
@@ -2081,16 +2122,31 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                     <span>
-                      Clean rows: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.cleanRowCount}</strong>
-                      {activeScopeQuality.rawRowCount > activeScopeQuality.cleanRowCount
-                        ? ` / ${activeScopeQuality.rawRowCount} raw`
-                        : ''}
+                      Original rows: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.rawRowCount}</strong>
+                    </span>
+                    {activeScopeQuality.skippedPreambleRows > 0 && (
+                      <span>
+                        Metadata lines skipped: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.skippedPreambleRows}</strong>
+                      </span>
+                    )}
+                    <span>
+                      Excluded rows:{' '}
+                      <strong className="text-slate-900 dark:text-slate-100">
+                        {activeScopeQuality.excludedRowsCount ??
+                          activeScopeQuality.duplicatesRemoved +
+                            activeScopeQuality.repeatedHeadersRemoved +
+                            activeScopeQuality.summaryRowsRemoved +
+                            activeScopeQuality.blankRowsRemoved}
+                      </strong>
+                    </span>
+                    <span>
+                      Final valid rows: <strong className="text-emerald-700 dark:text-emerald-300">{activeScopeQuality.cleanRowCount}</strong>
                     </span>
                     <span>
                       Duplicates removed: <strong className="text-slate-900 dark:text-slate-100">{activeScopeQuality.duplicatesRemoved}</strong>
                     </span>
                     <span>
-                      Messy/summary/blank skipped:{' '}
+                      Summary/blank skipped:{' '}
                       <strong className="text-slate-900 dark:text-slate-100">
                         {activeScopeQuality.repeatedHeadersRemoved +
                           activeScopeQuality.summaryRowsRemoved +
@@ -2104,6 +2160,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                   </div>
                 </div>
 
+                {activeScopeQuality.qualityScoreFormula && (
+                  <p className="mt-1.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                    Score Formula: {activeScopeQuality.qualityScoreFormula}
+                  </p>
+                )}
+
                 {activeScopeQuality.issues.length > 0 ? (
                   <ul className="mt-2.5 list-disc space-y-1 pl-4 text-[11px] text-slate-600 dark:text-slate-300">
                     {activeScopeQuality.issues.map((issue, idx) => (
@@ -2115,6 +2177,18 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                     No duplicate rows, missing metric values, invalid dates, or messy summary rows detected in the active slice.
                   </p>
                 )}
+              </div>
+            )}
+
+            {activeReport.summary.exposureCompatibilityWarning && (
+              <div className="flex items-start gap-2 rounded-xl border border-amber-300/75 bg-amber-50/85 px-4 py-3 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-950/30 dark:text-amber-100">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <p className="font-semibold">Reach vs. Views Strict Metric Separation Active</p>
+                  <p className="mt-0.5 text-[11px] leading-relaxed">
+                    {activeReport.summary.exposureCompatibilityWarning}
+                  </p>
+                </div>
               </div>
             )}
           </section>
@@ -2171,7 +2245,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
               <button
                 type="button"
                 disabled={isRefreshingAi}
-                onClick={handleRefreshAiInsightsForScope}
+                onClick={() => handleRefreshAiInsightsForScope()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-cyan-500/40 hover:text-cyan-700 disabled:opacity-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
               >
                 <Sparkles className={`h-3.5 w-3.5 text-cyan-500 ${isRefreshingAi ? 'animate-spin' : ''}`} />
@@ -3583,6 +3657,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                 onIncludePlatform={handleIncludePlatformFromAi}
                 aiConfig={aiConfig}
                 onUpdateAiConfig={onUpdateAiConfig}
+                onOpenAiSettings={onOpenProviders}
                 quickPrompts={contextualStarterPrompts}
                 extraContext={{
                   goal,
@@ -3842,17 +3917,22 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
                               {row.sourceFileName || '-'}
                             </td>
                           )}
-                          <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
-                            {row.missingFields?.includes('views') &&
-                            row.missingFields?.includes('reach') &&
-                            row.views === 0
-                              ? '—'
-                              : (row.presentMetrics?.impressions && !row.presentMetrics?.views && !row.presentMetrics?.reach
-                                  ? row.impressions || 0
-                                  : row.presentMetrics?.reach && !row.presentMetrics?.views
-                                  ? row.reach
-                                  : row.views
-                                ).toLocaleString()}
+                          <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
+                            {(() => {
+                              if (row.reach > 0 && row.views === 0) {
+                                return `${row.reach.toLocaleString()} Reach`;
+                              }
+                              if (row.views > 0 && row.reach === 0) {
+                                return `${row.views.toLocaleString()} Views`;
+                              }
+                              if (row.views > 0 && row.reach > 0) {
+                                return `${row.views.toLocaleString()} Views / ${row.reach.toLocaleString()} Reach`;
+                              }
+                              if ((row.impressions ?? 0) > 0) {
+                                return `${(row.impressions || 0).toLocaleString()} Impr.`;
+                              }
+                              return '—';
+                            })()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums">
                             {(row.presentMetrics && !row.presentMetrics.likes) ||

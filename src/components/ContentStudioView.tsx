@@ -21,25 +21,32 @@ import {
   AiSelectionConfig,
   ALL_PLATFORMS,
   AnalysisMode,
+  AspectRatioChoice,
   BrandProfile,
+  FallbackCandidate,
   GroundingSource,
   PlatformContentPack,
   SocialPlatform,
   StudioDeliverable,
   StudioDraftRecord,
+  VisualAssetLabel,
 } from '../types/bloom';
 import { PLATFORM_SPECS } from '../utils/platformIntel';
 import { PlatformPostVisual } from './PlatformPostVisual';
 import { PlatformIcon } from './PlatformIcon';
 import { BloomCore } from './BloomCore';
-import { safeFetchJson } from '../utils/safeApi';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
+import { SafeApiError, safeFetchJson } from '../utils/safeApi';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { fileToAttachment, IMAGE_FILE_ACCEPT } from '../utils/fileHelpers';
+import { buildLocalFallbackStudioDeliverable } from '../utils/visualFallback';
 
 interface ContentStudioViewProps {
   brand: BrandProfile | null;
   scopeId: string;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenProviders?: () => void;
   analyticsContext?: string;
   savedDrafts: StudioDraftRecord[];
   onSaveDraft: (draft: StudioDraftRecord) => void;
@@ -81,6 +88,8 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   brand,
   scopeId,
   aiConfig,
+  onUpdateAiConfig,
+  onOpenProviders,
   analyticsContext = '',
   savedDrafts,
   onSaveDraft,
@@ -113,7 +122,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
   const [durationTarget, setDurationTarget] = useState(DURATIONS[1]);
   const [conceptsPerPlatform, setConceptsPerPlatform] = useState<number>(1);
   const [preferredAspectRatio, setPreferredAspectRatio] = useState<
-    '' | '1:1' | '4:5' | '9:16' | '16:9'
+    '' | AspectRatioChoice
   >('');
   const [useWebGrounding, setUseWebGrounding] = useState<boolean>(true);
   const [referenceImage, setReferenceImage] = useState<{
@@ -123,11 +132,15 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     previewUrl: string;
   } | null>(null);
   const [generatingImageIdx, setGeneratingImageIdx] = useState<number | null>(null);
+  const [imageFallbackCandidatesByPack, setImageFallbackCandidatesByPack] = useState<
+    Record<number, FallbackCandidate[]>
+  >({});
   const [studioSources, setStudioSources] = useState<GroundingSource[]>([]);
   const [retrievedAt, setRetrievedAt] = useState<string>('');
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [studioError, setStudioError] = useState<SafeApiError | null>(null);
   const [result, setResult] = useState<StudioDeliverable | null>(null);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [activeOutputTab, setActiveOutputTab] = useState<OutputTab>(
@@ -194,6 +207,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
+    setStudioError(null);
     try {
       const att = await fileToAttachment(file);
       if (!att.base64Data || !att.previewUrl) {
@@ -212,16 +226,13 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     }
   };
 
-  const runGeneration = async () => {
+  const runGeneration = async (configOverride?: AiSelectionConfig) => {
     if (!topic.trim() || isGenerating) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsGenerating(true);
     setErrorMsg('');
+    setStudioError(null);
     setIsPlayingPacing(false);
-    setActiveSceneIdx(0);
-    setEditingPackIndex(null);
-    setActiveDraftId(null);
-    setStudioSources([]);
-    setRetrievedAt('');
 
     try {
       const data = await safeFetchJson<
@@ -246,14 +257,38 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             referenceImageBase64: referenceImage?.base64Data || '',
             referenceImageMimeType: referenceImage?.mimeType || 'image/jpeg',
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Content generation failed.'
       );
-      setResult(data);
-      if (Array.isArray(data.sources)) setStudioSources(data.sources);
-      if (data.retrievedAt) setRetrievedAt(data.retrievedAt);
+
+      const enrichedPacks = (Array.isArray(data.platformPacks) ? data.platformPacks : []).map(
+        (pack) => ({
+          ...pack,
+          creativeObjective: pack.creativeObjective || objective,
+          brandLogoText: pack.brandLogoText || brand?.name || 'BLOOM',
+          productImageUrl: pack.productImageUrl || referenceImage?.previewUrl || undefined,
+          visualRenderMode:
+            pack.visualRenderMode ||
+            (pack.imageGenerationStatus === 'generated' && pack.generatedImageUrl
+              ? 'ai_image'
+              : 'html_css_preview'),
+          visualAssetLabel:
+            pack.visualAssetLabel ||
+            ((pack.imageGenerationStatus === 'generated' && pack.generatedImageUrl
+              ? 'AI-generated image'
+              : 'Editable HTML/CSS preview') as VisualAssetLabel),
+        })
+      );
+
+      setResult({ ...data, platformPacks: enrichedPacks });
+      setActiveSceneIdx(0);
+      setEditingPackIndex(null);
+      setActiveDraftId(null);
+      setStudioSources(Array.isArray(data.sources) ? data.sources : []);
+      setRetrievedAt(data.retrievedAt || '');
+      setImageFallbackCandidatesByPack({});
 
       if (deliverableType === 'video_storyboard') {
         setActiveOutputTab('scripts');
@@ -263,10 +298,38 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
         setActiveOutputTab('drafts');
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to generate studio pack.');
+      if (err instanceof SafeApiError) {
+        setStudioError(err);
+        setErrorMsg(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to generate studio pack.';
+        setStudioError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setErrorMsg(msg);
+      }
     } finally {
       setIsGenerating(false);
     }
+  };
+
+  const handleGenerateLocalFallbackPack = (mode: 'html_css_preview' | 'text_concept' = 'html_css_preview') => {
+    const localDeliverable = buildLocalFallbackStudioDeliverable({
+      topic: topic.trim() || `${brand?.name || 'Brand'} ${objective} campaign`,
+      objective,
+      deliverableType,
+      platforms: activeTargetPlatforms,
+      preferredAspectRatio,
+      durationTarget,
+      brand,
+      referenceImageDataUrl: referenceImage?.previewUrl,
+      analyticsContext,
+      textOnly: mode === 'text_concept',
+      reason: studioError?.message || 'AI provider unavailable',
+    });
+    setResult(localDeliverable);
+    setActiveSceneIdx(0);
+    setEditingPackIndex(null);
+    setActiveDraftId(null);
+    setActiveOutputTab('drafts');
   };
 
   const handleGenerate = async (e: React.FormEvent) => {
@@ -274,11 +337,12 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
     await runGeneration();
   };
 
-  const handleGeneratePackImage = async (idx: number) => {
+  const handleGeneratePackImage = async (idx: number, imageConfigOverride?: AiSelectionConfig) => {
     if (!result) return;
     const pack = result.platformPacks[idx];
     if (!pack || generatingImageIdx !== null) return;
     setGeneratingImageIdx(idx);
+    const effectiveConfig = imageConfigOverride || aiConfig;
     try {
       const promptToUse =
         pack.imageGenerationPrompt ||
@@ -288,7 +352,11 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
         generated: boolean;
         imageDataUrl?: string;
         modelId?: string;
+        fallbackLevel?: 1 | 2 | 3 | 4;
+        assetLabel?: VisualAssetLabel;
         unavailableReason?: string;
+        attemptedModels?: string[];
+        fallbackCandidates?: FallbackCandidate[];
       }>(
         '/api/bloom/generate-image',
         {
@@ -299,29 +367,59 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             aspectRatio: ratio,
             referenceImageBase64: referenceImage?.base64Data || '',
             referenceImageMimeType: referenceImage?.mimeType || 'image/jpeg',
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Image generation request failed.'
       );
+
+      if (Array.isArray(data.fallbackCandidates)) {
+        setImageFallbackCandidatesByPack((prev) => ({
+          ...prev,
+          [idx]: data.fallbackCandidates || [],
+        }));
+      }
 
       if (data.generated && data.imageDataUrl) {
         updatePackField(idx, {
           generatedImageUrl: data.imageDataUrl,
           generatedImageModel: data.modelId || 'gemini-3.1-flash-lite-image',
           imageGenerationStatus: 'generated',
+          visualGenerationLevel: data.fallbackLevel || 1,
+          visualAssetLabel: data.assetLabel || 'AI-generated image',
+          visualRenderMode: 'ai_image',
+          attemptedImageModels: data.attemptedModels,
           imageUnavailableReason: undefined,
         });
       } else {
+        const hasAsset = Boolean(pack.productImageUrl || referenceImage?.previewUrl);
         updatePackField(idx, {
-          imageGenerationStatus: 'preview_only',
+          imageGenerationStatus: hasAsset ? 'data_driven' : 'preview_only',
+          visualGenerationLevel: hasAsset ? 3 : 2,
+          visualAssetLabel: 'Editable HTML/CSS preview',
+          visualRenderMode: 'html_css_preview',
+          productImageUrl: pack.productImageUrl || referenceImage?.previewUrl,
+          attemptedImageModels: data.attemptedModels,
           imageUnavailableReason:
             data.unavailableReason || 'Configured API key does not support image generation.',
         });
       }
     } catch (err) {
+      const apiErr = err instanceof SafeApiError ? err : null;
+      if (apiErr && apiErr.fallbackCandidates.length > 0) {
+        setImageFallbackCandidatesByPack((prev) => ({
+          ...prev,
+          [idx]: apiErr.fallbackCandidates,
+        }));
+      }
+      const hasAsset = Boolean(pack.productImageUrl || referenceImage?.previewUrl);
       updatePackField(idx, {
-        imageGenerationStatus: 'preview_only',
+        imageGenerationStatus: hasAsset ? 'data_driven' : 'preview_only',
+        visualGenerationLevel: hasAsset ? 3 : 2,
+        visualAssetLabel: 'Editable HTML/CSS preview',
+        visualRenderMode: 'html_css_preview',
+        productImageUrl: pack.productImageUrl || referenceImage?.previewUrl,
+        attemptedImageModels: apiErr?.attemptedModels,
         imageUnavailableReason:
           err instanceof Error ? err.message : 'Image generation request failed.',
       });
@@ -767,25 +865,61 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
             <select
               value={preferredAspectRatio}
               onChange={(e) =>
-                setPreferredAspectRatio(e.target.value as '' | '1:1' | '4:5' | '9:16' | '16:9')
+                setPreferredAspectRatio(e.target.value as '' | AspectRatioChoice)
               }
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
             >
               <option value="">Platform Native (Auto)</option>
               <option value="1:1">1:1 Square</option>
               <option value="4:5">4:5 Portrait Feed</option>
-              <option value="9:16">9:16 Vertical</option>
-              <option value="16:9">16:9 Landscape</option>
+              <option value="9:16">9:16 Vertical (Reels / TikTok)</option>
+              <option value="16:9">16:9 Landscape (YouTube)</option>
+              <option value="2:3">2:3 Pinterest Pin</option>
             </select>
           </div>
         </div>
 
-        {errorMsg && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
-          >
-            {errorMsg}
+        {(studioError || errorMsg) && (
+          <div className="space-y-2">
+            <ResilientErrorBanner
+              message={studioError?.message || errorMsg}
+              code={studioError?.code}
+              retryAfterSec={studioError?.retryAfterSec}
+              attemptedModels={studioError?.attemptedModels}
+              fallbackCandidates={studioError?.fallbackCandidates}
+              canRetry={studioError?.canRetry ?? true}
+              aiConfig={aiConfig}
+              onRetry={() => runGeneration()}
+              onSelectFallback={
+                onUpdateAiConfig
+                  ? (cand) => {
+                      const nextCfg: AiSelectionConfig = {
+                        providerId: cand.providerId,
+                        modelId: cand.modelId,
+                        fallbackMode: aiConfig?.fallbackMode || 'ask',
+                        visionProviderId: aiConfig?.visionProviderId,
+                        visionModelId: aiConfig?.visionModelId,
+                        imageProviderId: aiConfig?.imageProviderId,
+                        imageModelId: aiConfig?.imageModelId,
+                      };
+                      onUpdateAiConfig(nextCfg);
+                      runGeneration(nextCfg);
+                    }
+                  : undefined
+              }
+              onGenerateLocalPreview={() => handleGenerateLocalFallbackPack('html_css_preview')}
+              localPreviewLabel="Generate Editable Visual Preview (Levels 2–3)"
+              onOpenAiSettings={onOpenProviders}
+            />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => handleGenerateLocalFallbackPack('text_concept')}
+                className="text-[11px] font-medium text-cyan-700 underline underline-offset-2 hover:text-cyan-600 dark:text-cyan-300"
+              >
+                Or generate Level 4 Text-Only Creative Package offline
+              </button>
+            </div>
           </div>
         )}
 
@@ -853,7 +987,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={runGeneration}
+                  onClick={() => runGeneration()}
                   disabled={isGenerating}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-cyan-500/40 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-200"
                 >
@@ -1040,6 +1174,35 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
 
                       {isEditing ? (
                         <div className="mt-4 space-y-3 text-xs">
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                                Creative Objective
+                              </label>
+                              <input
+                                type="text"
+                                value={pack.creativeObjective || ''}
+                                onChange={(e) =>
+                                  updatePackField(idx, { creativeObjective: e.target.value })
+                                }
+                                placeholder={objective}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
+                                Brand Logo Mark
+                              </label>
+                              <input
+                                type="text"
+                                value={pack.brandLogoText ?? brand?.name ?? ''}
+                                onChange={(e) =>
+                                  updatePackField(idx, { brandLogoText: e.target.value })
+                                }
+                                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-cyan-500 focus:outline-none dark:border-slate-700 dark:bg-[#0D1528] dark:text-slate-100"
+                              />
+                            </div>
+                          </div>
                           <div>
                             <label className="mb-1 block font-medium text-slate-500 dark:text-slate-400">
                               Opening Hook
@@ -1239,6 +1402,28 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({
                                 onUpdatePack={(patch) => updatePackField(idx, patch)}
                                 onGenerateImage={() => handleGeneratePackImage(idx)}
                                 isGeneratingImage={generatingImageIdx === idx}
+                                imageFallbackCandidates={imageFallbackCandidatesByPack[idx] || []}
+                                onSelectImageFallback={async (cand) => {
+                                  const nextCfg: AiSelectionConfig = {
+                                    providerId: aiConfig?.providerId || 'gemini_default',
+                                    modelId: aiConfig?.modelId || 'gemini-4-hydrogen',
+                                    fallbackMode: aiConfig?.fallbackMode || 'ask',
+                                    visionProviderId: aiConfig?.visionProviderId,
+                                    visionModelId: aiConfig?.visionModelId,
+                                    imageProviderId: cand.providerId,
+                                    imageModelId: cand.modelId,
+                                  };
+                                  onUpdateAiConfig?.(nextCfg);
+                                  await handleGeneratePackImage(idx, nextCfg);
+                                }}
+                                onSendToCalendar={
+                                  onSendToCalendar
+                                    ? (p) =>
+                                        onSendToCalendar(
+                                          `${p.platform} (${p.format}, ${p.aspectRatio || 'auto'}): ${p.creativeTitle || p.hook} — ${p.cta}`
+                                        )
+                                    : undefined
+                                }
                               />
                             </div>
                           )}

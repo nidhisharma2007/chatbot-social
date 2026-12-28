@@ -26,6 +26,7 @@ import {
 import { PlatformPostVisual } from './PlatformPostVisual';
 import { PlatformIcon } from './PlatformIcon';
 import { BloomCore, BloomCoreState } from './BloomCore';
+import { InspectedLinkList } from './InspectedLinkList';
 import {
   AiProviderId,
   AiSelectionConfig,
@@ -38,6 +39,7 @@ import {
   ChatSession,
   FallbackCandidate,
   GroundingSource,
+  InspectedLinkSummary,
   ProviderSummary,
   SocialPlatform,
 } from '../types/bloom';
@@ -83,6 +85,10 @@ interface CoPilotViewProps {
 
 interface FailedAttemptState {
   message: string;
+  code?: string;
+  retryAfterSec?: number;
+  attemptedModels?: string[];
+  canRetry?: boolean;
   candidates: FallbackCandidate[];
   retryText: string;
   retryPostCards: boolean;
@@ -356,6 +362,14 @@ const CoPilotMessageCard = React.memo<CoPilotMessageCardProps>(
                 );
               })}
             </div>
+          )}
+
+          {/* Inspected Platform / Web Links */}
+          {msg.inspectedLinks && msg.inspectedLinks.length > 0 && (
+            <InspectedLinkList
+              links={msg.inspectedLinks}
+              heading="Analyzed Platform & Web Links"
+            />
           )}
 
           {/* Grounding Sources */}
@@ -640,6 +654,9 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
   }, [providers, aiConfig.providerId, aiConfig.modelId]);
 
   const resolveModelLabel = (providerId: AiProviderId, modelId: string): string => {
+    if (providerId === 'local_rules' || modelId === 'bloom-rule-nodes') {
+      return 'Local Rule Nodes';
+    }
     const p = providers.find((x) => x.id === providerId);
     const m = p?.models.find((x) => x.id === modelId);
     return `${p?.name || providerId} · ${m?.name || modelId}`;
@@ -1030,7 +1047,12 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
     setIsStreaming(true);
     setStreamingText('');
     streamBufferRef.current = '';
-    setStreamingStatus(`Connecting to ${resolveModelLabel(effectiveAiConfig.providerId, effectiveAiConfig.modelId)}...`);
+    setStreamingStatus(
+      effectiveAiConfig.providerId === 'gemini_default' &&
+        activeProviderSummary?.status === 'unavailable'
+        ? 'Generating via Local Rule Nodes...'
+        : `Connecting to ${resolveModelLabel(effectiveAiConfig.providerId, effectiveAiConfig.modelId)}...`
+    );
     requestAnimationFrame(() => {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     });
@@ -1079,6 +1101,10 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
           const msg = err instanceof Error ? err.message : 'Request failed.';
           setFailedAttempt({
             message: msg,
+            code: apiErr?.code,
+            retryAfterSec: apiErr?.retryAfterSec,
+            attemptedModels: apiErr?.attemptedModels,
+            canRetry: apiErr?.canRetry ?? true,
             candidates: apiErr ? apiErr.fallbackCandidates : [],
             retryText: textToSend,
             retryPostCards: effectivePostCards,
@@ -1167,6 +1193,10 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
         const apiErr = await readResponseError(response, `Request failed (${response.status})`);
         setFailedAttempt({
           message: apiErr.message,
+          code: apiErr.code,
+          retryAfterSec: apiErr.retryAfterSec,
+          attemptedModels: apiErr.attemptedModels,
+          canRetry: apiErr.canRetry,
           candidates: apiErr.fallbackCandidates,
           retryText: textToSend,
           retryPostCards: effectivePostCards,
@@ -1188,6 +1218,7 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
       let buffer = '';
       let accumulated = '';
       let sources: GroundingSource[] = [];
+      let inspectedLinks: InspectedLinkSummary[] = [];
       let actualProvider = effectiveAiConfig.providerId;
       let actualModel = effectiveAiConfig.modelId;
 
@@ -1207,6 +1238,8 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
         } else if (payload.type === 'chunk' && typeof payload.text === 'string' && payload.text) {
           accumulated += payload.text;
           scheduleFlushStream(accumulated);
+        } else if (payload.type === 'links' && Array.isArray(payload.links)) {
+          inspectedLinks = payload.links as InspectedLinkSummary[];
         } else if (payload.type === 'sources' && Array.isArray(payload.sources)) {
           sources = payload.sources as GroundingSource[];
         } else if (payload.type === 'fallback') {
@@ -1217,9 +1250,15 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
             actualModel = payload.toModel;
           }
           const reason = typeof payload.reason === 'string' ? payload.reason : 'temporary issue';
-          setFallbackNotice(
-            `Auto-switched to ${resolveModelLabel(actualProvider, actualModel)} (${reason})`
-          );
+          if (actualProvider === 'local_rules' || actualModel === 'bloom-rule-nodes') {
+            setFallbackNotice(
+              'Running on Local Rule Nodes while Default Gemini key is unavailable. Switch or add a live API key anytime in AI Providers.'
+            );
+          } else {
+            setFallbackNotice(
+              `Auto-switched to ${resolveModelLabel(actualProvider, actualModel)} (${reason})`
+            );
+          }
         } else if (payload.type === 'done') {
           if (typeof payload.providerId === 'string') {
             actualProvider = payload.providerId as AiProviderId;
@@ -1232,8 +1271,20 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
             typeof payload.error === 'string' && payload.error
               ? payload.error
               : 'Error during strategy generation.';
+          const errCode = typeof payload.code === 'string' ? payload.code : undefined;
+          const isAuthOrQuota =
+            errCode === 'AUTH_INVALID' ||
+            errCode === 'QUOTA_EXHAUSTED' ||
+            errCode === 'NOT_CONFIGURED';
           setFailedAttempt({
             message: errMsg,
+            code: errCode,
+            retryAfterSec:
+              typeof payload.retryAfterSec === 'number' ? payload.retryAfterSec : undefined,
+            attemptedModels: Array.isArray(payload.attemptedModels)
+              ? (payload.attemptedModels as string[])
+              : undefined,
+            canRetry: typeof payload.canRetry === 'boolean' ? payload.canRetry : !isAuthOrQuota,
             candidates: Array.isArray(payload.fallbackCandidates)
               ? (payload.fallbackCandidates as FallbackCandidate[])
               : [],
@@ -1284,6 +1335,7 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
           analysisMode: activeAnalysisMode,
           modelLabel: resolvedLabel,
           sources: sources.length > 0 ? sources : undefined,
+          inspectedLinks: inspectedLinks.length > 0 ? inspectedLinks : undefined,
           timestamp: new Date().toISOString(),
         };
 
@@ -1646,7 +1698,10 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
           <span aria-hidden="true">·</span>
           <span>
             <span className="font-semibold text-slate-700 dark:text-slate-300">Model:</span>{' '}
-            {resolveModelLabel(aiConfig.providerId, aiConfig.modelId)}
+            {activeProviderSummary?.id === 'gemini_default' &&
+            activeProviderSummary?.status === 'unavailable'
+              ? 'Local Rule Nodes (Default Gemini unavailable)'
+              : resolveModelLabel(aiConfig.providerId, aiConfig.modelId)}
           </span>
         </div>
 
@@ -1826,21 +1881,52 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({
             >
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
-                <p className="leading-relaxed">{errorMsg}</p>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-rose-950 dark:text-rose-100">
+                      {failedAttempt?.code === 'AUTH_INVALID'
+                        ? 'Invalid or rejected API key'
+                        : failedAttempt?.code === 'QUOTA_EXHAUSTED'
+                        ? 'Provider quota or billing limit reached'
+                        : failedAttempt?.code === 'NOT_CONFIGURED'
+                        ? 'AI provider not configured'
+                        : 'AI request could not complete'}
+                    </span>
+                    {failedAttempt?.code && (
+                      <span className="rounded bg-rose-200/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-900 dark:bg-rose-500/20 dark:text-rose-200">
+                        {failedAttempt.code}
+                      </span>
+                    )}
+                    {typeof failedAttempt?.retryAfterSec === 'number' &&
+                      failedAttempt.retryAfterSec > 0 && (
+                        <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-rose-800 dark:bg-slate-900/60 dark:text-rose-200">
+                          Retry after ~{failedAttempt.retryAfterSec}s
+                        </span>
+                      )}
+                  </div>
+                  <p className="leading-relaxed">{errorMsg}</p>
+                  {failedAttempt?.attemptedModels && failedAttempt.attemptedModels.length > 0 && (
+                    <p className="font-mono text-[10px] text-rose-800/80 dark:text-rose-300/75">
+                      Attempted: {failedAttempt.attemptedModels.slice(0, 4).join(' → ')}
+                    </p>
+                  )}
+                </div>
               </div>
 
               {failedAttempt && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      sendMessage(undefined, undefined, { retrySnapshot: failedAttempt })
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 font-medium text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:bg-[#0E1629] dark:text-rose-200"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>Retry Current Model</span>
-                  </button>
+                  {failedAttempt.canRetry !== false && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        sendMessage(undefined, undefined, { retrySnapshot: failedAttempt })
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 font-medium text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:bg-[#0E1629] dark:text-rose-200"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Retry Current Model</span>
+                    </button>
+                  )}
 
                   {failedAttempt.candidates.map((cand) => (
                     <button

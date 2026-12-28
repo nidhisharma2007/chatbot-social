@@ -33,6 +33,7 @@ import {
   AnalyticsReport,
   AnalyticsRow,
   BrandProfile,
+  InspectedLinkSummary,
   PlatformCompetitorRecord,
   PlatformCompetitorResult,
   PlatformPlaybookResult,
@@ -52,8 +53,10 @@ import {
 } from '../utils/platformIntel';
 import { CSV_FILE_ACCEPT, fileToAttachment, IMAGE_FILE_ACCEPT } from '../utils/fileHelpers';
 import { BloomCore } from './BloomCore';
-import { safeFetchJson } from '../utils/safeApi';
+import { SafeApiError, safeFetchJson } from '../utils/safeApi';
 import { CsvAiPromptPanel } from './CsvAiPromptPanel';
+import { ResilientErrorBanner } from './ResilientErrorBanner';
+import { InspectedLinkList } from './InspectedLinkList';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { getPlatformHex, PlatformIcon } from './PlatformIcon';
 
@@ -61,6 +64,8 @@ interface PlatformWorkspaceViewProps {
   brand: BrandProfile | null;
   scopeId: string;
   aiConfig?: AiSelectionConfig;
+  onUpdateAiConfig?: (next: AiSelectionConfig) => void;
+  onOpenProviders?: () => void;
   mode: AnalysisMode;
   onChangeMode: (mode: AnalysisMode) => void;
   focusedPlatform: SocialPlatform;
@@ -137,6 +142,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   brand,
   scopeId,
   aiConfig,
+  onUpdateAiConfig,
+  onOpenProviders,
   mode,
   onChangeMode,
   focusedPlatform,
@@ -170,12 +177,15 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   const [platformAiMap, setPlatformAiMap] = useState<Record<string, AnalyticsAiInsights>>({});
   const [isLoadingPlatformAi, setIsLoadingPlatformAi] = useState(false);
   const [platformAiError, setPlatformAiError] = useState('');
+  const [platformAiApiError, setPlatformAiApiError] = useState<SafeApiError | null>(null);
 
   // Individual Post Deep-Dive state
   const [postTitle, setPostTitle] = useState('');
   const [postFormat, setPostFormat] = useState('');
   const [postCaption, setPostCaption] = useState('');
   const [postUrl, setPostUrl] = useState('');
+  const [postLinkPreview, setPostLinkPreview] = useState<InspectedLinkSummary | null>(null);
+  const [isInspectingPostLink, setIsInspectingPostLink] = useState(false);
   const [postNotes, setPostNotes] = useState('');
   const [selectedMetricsRow, setSelectedMetricsRow] = useState<AnalyticsRow | null>(null);
   const [postImageBase64, setPostImageBase64] = useState('');
@@ -183,6 +193,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   const [postImagePreview, setPostImagePreview] = useState('');
   const [isAnalyzingPost, setIsAnalyzingPost] = useState(false);
   const [postError, setPostError] = useState('');
+  const [postApiError, setPostApiError] = useState<SafeApiError | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Platform Strategy & Playbook state
@@ -193,6 +204,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   const [playbookUseGrounding, setPlaybookUseGrounding] = useState(true);
   const [isLoadingPlaybook, setIsLoadingPlaybook] = useState(false);
   const [playbookError, setPlaybookError] = useState('');
+  const [playbookApiError, setPlaybookApiError] = useState<SafeApiError | null>(null);
 
   // Platform Competitor Intelligence state
   const [competitorName, setCompetitorName] = useState('');
@@ -205,6 +217,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
   >({});
   const [isAnalyzingCompetitor, setIsAnalyzingCompetitor] = useState(false);
   const [competitorError, setCompetitorError] = useState('');
+  const [competitorApiError, setCompetitorApiError] = useState<SafeApiError | null>(null);
 
   const spec = PLATFORM_SPECS[focusedPlatform] || PLATFORM_SPECS.Instagram;
   const activeReport = reports.find((r) => r.id === selectedReportId) || reports[0] || null;
@@ -226,9 +239,14 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
     setPlayIndex(null);
     setIsPlaying(false);
     setPlatformAiError('');
+    setPlatformAiApiError(null);
     setPlaybookError('');
+    setPlaybookApiError(null);
     setPostError('');
+    setPostApiError(null);
+    setPostLinkPreview(null);
     setCompetitorError('');
+    setCompetitorApiError(null);
     setSelectedMetricsRow(null);
     setPostFormat(spec.nativeFormats[0] || 'Post');
   }, [focusedPlatform, spec.nativeFormats]);
@@ -353,10 +371,12 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
     }
   };
 
-  const runPlatformDiagnosis = async () => {
+  const runPlatformDiagnosis = async (configOverride?: AiSelectionConfig) => {
     if (stats.rows.length === 0 || isLoadingPlatformAi) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsLoadingPlatformAi(true);
     setPlatformAiError('');
+    setPlatformAiApiError(null);
     try {
       const { summary, platformBreakdown, formatBreakdown } = summarizeAnalyticsRows(stats.rows);
       const data = await safeFetchJson<AnalyticsAiInsights>(
@@ -373,7 +393,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
             analysisMode: 'individual',
             focusedPlatform,
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         `Failed to analyze ${focusedPlatform} dataset.`
@@ -390,18 +410,25 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         },
       }));
     } catch (err) {
-      setPlatformAiError(
-        err instanceof Error ? err.message : `Unable to diagnose ${focusedPlatform} data.`
-      );
+      if (err instanceof SafeApiError) {
+        setPlatformAiApiError(err);
+        setPlatformAiError(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : `Unable to diagnose ${focusedPlatform} data.`;
+        setPlatformAiApiError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setPlatformAiError(msg);
+      }
     } finally {
       setIsLoadingPlatformAi(false);
     }
   };
 
-  const handleGeneratePlaybook = async () => {
+  const handleGeneratePlaybook = async (configOverride?: AiSelectionConfig) => {
     if (isLoadingPlaybook) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsLoadingPlaybook(true);
     setPlaybookError('');
+    setPlaybookApiError(null);
     try {
       const data = await safeFetchJson<PlatformPlaybookResult>(
         '/api/bloom/platform-playbook',
@@ -413,7 +440,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
             goal: playbookGoal.trim() || brand?.goals || 'Organic Growth, Saves & Conversions',
             useWebGrounding: playbookUseGrounding,
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         `Failed to generate ${focusedPlatform} playbook.`
@@ -435,19 +462,25 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         },
       }));
     } catch (err) {
-      setPlaybookError(
-        err instanceof Error ? err.message : `Unable to generate ${focusedPlatform} playbook.`
-      );
+      if (err instanceof SafeApiError) {
+        setPlaybookApiError(err);
+        setPlaybookError(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : `Unable to generate ${focusedPlatform} playbook.`;
+        setPlaybookApiError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setPlaybookError(msg);
+      }
     } finally {
       setIsLoadingPlaybook(false);
     }
   };
 
-  const handleAnalyzePost = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runPostAnalysis = async (configOverride?: AiSelectionConfig) => {
     if (isAnalyzingPost) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsAnalyzingPost(true);
     setPostError('');
+    setPostApiError(null);
     try {
       const baseline =
         stats.totalPosts > 0
@@ -478,7 +511,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
             imageBase64: postImageBase64,
             mimeType: postImageMime,
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Post analysis failed.'
@@ -490,7 +523,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
         createdAt: new Date().toISOString(),
         result: {
           platform: data?.platform || focusedPlatform,
-          postTitle: data?.postTitle || postTitle || 'Analyzed Post',
+          postTitle: data?.postTitle || postTitle || data?.inspectedLink?.title || 'Analyzed Post',
           format: data?.format || postFormat || 'Post',
           performanceVerdict: data?.performanceVerdict || 'Solid',
           verifiedMetricsUsed: Array.isArray(data?.verifiedMetricsUsed)
@@ -516,21 +549,69 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
               : [],
             formatRecommendation: data?.platformSpecificTweaks?.formatRecommendation || '',
           },
+          ...(data?.inspectedLink ? { inspectedLink: data.inspectedLink } : {}),
         },
       };
+      if (data?.inspectedLink) {
+        setPostLinkPreview(data.inspectedLink);
+      }
       onAddPostAnalysis(record);
     } catch (err) {
-      setPostError(err instanceof Error ? err.message : 'Unable to analyze post.');
+      if (err instanceof SafeApiError) {
+        setPostApiError(err);
+        setPostError(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to analyze post.';
+        setPostApiError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setPostError(msg);
+      }
     } finally {
       setIsAnalyzingPost(false);
     }
   };
 
-  const handleAnalyzeCompetitor = async (e: React.FormEvent) => {
+  const handleInspectPostLink = async () => {
+    const trimmed = postUrl.trim();
+    if (!trimmed || isInspectingPostLink) return;
+    setIsInspectingPostLink(true);
+    setPostError('');
+    try {
+      const data = await safeFetchJson<{ link: InspectedLinkSummary | null }>(
+        '/api/bloom/inspect-link',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: trimmed }),
+        },
+        'Failed to inspect link.'
+      );
+      if (data.link) {
+        setPostLinkPreview(data.link);
+        if (!postTitle.trim() && data.link.title) {
+          setPostTitle(data.link.title);
+        }
+        if (!postCaption.trim() && (data.link.description || data.link.contentSnippet)) {
+          setPostCaption((data.link.description || data.link.contentSnippet || '').slice(0, 1200));
+        }
+      }
+    } catch (err) {
+      setPostError(err instanceof Error ? err.message : 'Unable to inspect link.');
+    } finally {
+      setIsInspectingPostLink(false);
+    }
+  };
+
+  const handleAnalyzePost = async (e: React.FormEvent) => {
     e.preventDefault();
+    await runPostAnalysis();
+  };
+
+  const runCompetitorAnalysis = async (configOverride?: AiSelectionConfig) => {
     if (!competitorName.trim() || isAnalyzingCompetitor) return;
+    const effectiveConfig = configOverride || aiConfig;
     setIsAnalyzingCompetitor(true);
     setCompetitorError('');
+    setCompetitorApiError(null);
     try {
       const compCsv = competitorCsvByPlatform[focusedPlatform];
       const csvSnippet =
@@ -557,7 +638,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
             notes: `${competitorNotes.trim()}${csvSnippet}`.trim(),
             goal: brand?.goals || '',
             brand,
-            aiConfig,
+            aiConfig: effectiveConfig,
           }),
         },
         'Competitor analysis failed.'
@@ -597,6 +678,9 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
           differentiationPlaybook: Array.isArray(data?.differentiationPlaybook)
             ? data.differentiationPlaybook
             : [],
+          ...(Array.isArray(data?.inspectedLinks) && data.inspectedLinks.length > 0
+            ? { inspectedLinks: data.inspectedLinks }
+            : {}),
         },
       };
       onAddCompetitorIntel(record);
@@ -605,12 +689,22 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
       setCompetitorSocialUrl('');
       setCompetitorNotes('');
     } catch (err) {
-      setCompetitorError(
-        err instanceof Error ? err.message : 'Unable to analyze competitor.'
-      );
+      if (err instanceof SafeApiError) {
+        setCompetitorApiError(err);
+        setCompetitorError(err.message);
+      } else {
+        const msg = err instanceof Error ? err.message : 'Unable to analyze competitor.';
+        setCompetitorApiError(new SafeApiError(msg, { code: 'UNKNOWN', canRetry: true }));
+        setCompetitorError(msg);
+      }
     } finally {
       setIsAnalyzingCompetitor(false);
     }
+  };
+
+  const handleAnalyzeCompetitor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runCompetitorAnalysis();
   };
 
   const launchRowDeepDive = (row: AnalyticsRow) => {
@@ -1363,6 +1457,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     brand={brand}
                     analysisMode="cross"
                     aiConfig={aiConfig}
+                    onUpdateAiConfig={onUpdateAiConfig}
+                    onOpenAiSettings={onOpenProviders}
                     quickPrompts={[
                       `Compare ${comparisonPlatforms.join(' vs ')} engagement, saves, shares, and follower gain.`,
                       `Which platform delivered the highest ROI per post and why?`,
@@ -1821,6 +1917,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     analysisMode="individual"
                     focusedPlatform={focusedPlatform}
                     aiConfig={aiConfig}
+                    onUpdateAiConfig={onUpdateAiConfig}
+                    onOpenAiSettings={onOpenProviders}
                     quickPrompts={[
                       `Which ${focusedPlatform} formats and hooks drive the highest saves and engagement?`,
                       `Compare ${focusedPlatform} top posts vs bottom posts with a table.`,
@@ -1880,7 +1978,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                   <button
                     type="button"
                     disabled={isLoadingPlaybook}
-                    onClick={handleGeneratePlaybook}
+                    onClick={() => handleGeneratePlaybook()}
                     className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 dark:bg-cyan-500 dark:text-slate-950 whitespace-nowrap"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
@@ -1892,10 +1990,35 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                   </button>
                 </div>
 
-                {playbookError && (
-                  <p role="alert" className="text-xs text-rose-500">
-                    {playbookError}
-                  </p>
+                {(playbookApiError || playbookError) && (
+                  <ResilientErrorBanner
+                    message={playbookApiError?.message || playbookError}
+                    code={playbookApiError?.code}
+                    retryAfterSec={playbookApiError?.retryAfterSec}
+                    attemptedModels={playbookApiError?.attemptedModels}
+                    fallbackCandidates={playbookApiError?.fallbackCandidates}
+                    canRetry={playbookApiError?.canRetry ?? true}
+                    aiConfig={aiConfig}
+                    onRetry={() => handleGeneratePlaybook()}
+                    onSelectFallback={
+                      onUpdateAiConfig
+                        ? (cand) => {
+                            const nextCfg: AiSelectionConfig = {
+                              providerId: cand.providerId,
+                              modelId: cand.modelId,
+                              fallbackMode: aiConfig?.fallbackMode || 'ask',
+                              visionProviderId: aiConfig?.visionProviderId,
+                              visionModelId: aiConfig?.visionModelId,
+                              imageProviderId: aiConfig?.imageProviderId,
+                              imageModelId: aiConfig?.imageModelId,
+                            };
+                            onUpdateAiConfig(nextCfg);
+                            handleGeneratePlaybook(nextCfg);
+                          }
+                        : undefined
+                    }
+                    onOpenAiSettings={onOpenProviders}
+                  />
                 )}
 
                 {!currentPlaybook && !isLoadingPlaybook && (
@@ -2127,17 +2250,36 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     </div>
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Post URL (optional)
+                        Post URL (Analyzed Automatically)
                       </label>
-                      <input
-                        type="url"
-                        value={postUrl}
-                        onChange={(e) => setPostUrl(e.target.value)}
-                        placeholder="https://..."
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
-                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          type="url"
+                          value={postUrl}
+                          onChange={(e) => {
+                            setPostUrl(e.target.value);
+                            if (postLinkPreview) setPostLinkPreview(null);
+                          }}
+                          placeholder="https://..."
+                          className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-800 dark:bg-[#0D1528] dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleInspectPostLink}
+                          disabled={!postUrl.trim() || isInspectingPostLink}
+                          className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] font-semibold text-cyan-700 hover:border-cyan-500/40 disabled:opacity-50 dark:border-slate-800 dark:bg-[#0D1528] dark:text-cyan-300"
+                        >
+                          {isInspectingPostLink ? 'Reading...' : 'Fetch'}
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {postLinkPreview && (
+                    <div className="-mt-2">
+                      <InspectedLinkList links={[postLinkPreview]} heading="Fetched Link Preview" />
+                    </div>
+                  )}
 
                   <div>
                     <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -2217,10 +2359,35 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     )}
                   </div>
 
-                  {postError && (
-                    <p role="alert" className="text-xs text-rose-500">
-                      {postError}
-                    </p>
+                  {(postApiError || postError) && (
+                    <ResilientErrorBanner
+                      message={postApiError?.message || postError}
+                      code={postApiError?.code}
+                      retryAfterSec={postApiError?.retryAfterSec}
+                      attemptedModels={postApiError?.attemptedModels}
+                      fallbackCandidates={postApiError?.fallbackCandidates}
+                      canRetry={postApiError?.canRetry ?? true}
+                      aiConfig={aiConfig}
+                      onRetry={() => runPostAnalysis()}
+                      onSelectFallback={
+                        onUpdateAiConfig
+                          ? (cand) => {
+                              const nextCfg: AiSelectionConfig = {
+                                providerId: cand.providerId,
+                                modelId: cand.modelId,
+                                fallbackMode: aiConfig?.fallbackMode || 'ask',
+                                visionProviderId: aiConfig?.visionProviderId,
+                                visionModelId: aiConfig?.visionModelId,
+                                imageProviderId: aiConfig?.imageProviderId,
+                                imageModelId: aiConfig?.imageModelId,
+                              };
+                              onUpdateAiConfig(nextCfg);
+                              runPostAnalysis(nextCfg);
+                            }
+                          : undefined
+                      }
+                      onOpenAiSettings={onOpenProviders}
+                    />
                   )}
 
                   <button
@@ -2397,6 +2564,13 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                               </p>
                             )}
                           </div>
+
+                          {r.inspectedLink && (
+                            <InspectedLinkList
+                              links={[r.inspectedLink]}
+                              heading="Inspected Source Link"
+                            />
+                          )}
                         </div>
                       );
                     })
@@ -2416,6 +2590,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                   analysisMode="individual"
                   focusedPlatform={focusedPlatform}
                   aiConfig={aiConfig}
+                  onUpdateAiConfig={onUpdateAiConfig}
+                  onOpenAiSettings={onOpenProviders}
                   extraContext={{
                     selectedPost:
                       selectedMetricsRow ||
@@ -2591,10 +2767,35 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     </div>
                   </div>
 
-                  {competitorError && (
-                    <p role="alert" className="text-xs text-rose-500">
-                      {competitorError}
-                    </p>
+                  {(competitorApiError || competitorError) && (
+                    <ResilientErrorBanner
+                      message={competitorApiError?.message || competitorError}
+                      code={competitorApiError?.code}
+                      retryAfterSec={competitorApiError?.retryAfterSec}
+                      attemptedModels={competitorApiError?.attemptedModels}
+                      fallbackCandidates={competitorApiError?.fallbackCandidates}
+                      canRetry={competitorApiError?.canRetry ?? true}
+                      aiConfig={aiConfig}
+                      onRetry={competitorName.trim() ? () => runCompetitorAnalysis() : undefined}
+                      onSelectFallback={
+                        onUpdateAiConfig && competitorName.trim()
+                          ? (cand) => {
+                              const nextCfg: AiSelectionConfig = {
+                                providerId: cand.providerId,
+                                modelId: cand.modelId,
+                                fallbackMode: aiConfig?.fallbackMode || 'ask',
+                                visionProviderId: aiConfig?.visionProviderId,
+                                visionModelId: aiConfig?.visionModelId,
+                                imageProviderId: aiConfig?.imageProviderId,
+                                imageModelId: aiConfig?.imageModelId,
+                              };
+                              onUpdateAiConfig(nextCfg);
+                              runCompetitorAnalysis(nextCfg);
+                            }
+                          : undefined
+                      }
+                      onOpenAiSettings={onOpenProviders}
+                    />
                   )}
 
                   <button
@@ -2793,6 +2994,13 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                             </div>
                           )}
 
+                          {Array.isArray(c.inspectedLinks) && c.inspectedLinks.length > 0 && (
+                            <InspectedLinkList
+                              links={c.inspectedLinks}
+                              heading="Inspected Competitor Links"
+                            />
+                          )}
+
                           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
                             <div>
                               <p className="font-semibold text-slate-800 dark:text-slate-200">
@@ -2892,6 +3100,8 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                   analysisMode="individual"
                   focusedPlatform={focusedPlatform}
                   aiConfig={aiConfig}
+                  onUpdateAiConfig={onUpdateAiConfig}
+                  onOpenAiSettings={onOpenProviders}
                 />
               )}
             </div>
@@ -3104,7 +3314,7 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                     <button
                       type="button"
                       disabled={isLoadingPlatformAi}
-                      onClick={runPlatformDiagnosis}
+                      onClick={() => runPlatformDiagnosis()}
                       className="rounded-lg bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50 dark:bg-cyan-500 dark:text-slate-950 whitespace-nowrap"
                     >
                       {isLoadingPlatformAi
@@ -3114,10 +3324,35 @@ export const PlatformWorkspaceView: React.FC<PlatformWorkspaceViewProps> = ({
                   )}
                 </div>
 
-                {platformAiError && (
-                  <p role="alert" className="text-xs text-rose-500">
-                    {platformAiError}
-                  </p>
+                {(platformAiApiError || platformAiError) && (
+                  <ResilientErrorBanner
+                    message={platformAiApiError?.message || platformAiError}
+                    code={platformAiApiError?.code}
+                    retryAfterSec={platformAiApiError?.retryAfterSec}
+                    attemptedModels={platformAiApiError?.attemptedModels}
+                    fallbackCandidates={platformAiApiError?.fallbackCandidates}
+                    canRetry={platformAiApiError?.canRetry ?? true}
+                    aiConfig={aiConfig}
+                    onRetry={stats.rows.length > 0 ? () => runPlatformDiagnosis() : undefined}
+                    onSelectFallback={
+                      onUpdateAiConfig && stats.rows.length > 0
+                        ? (cand) => {
+                            const nextCfg: AiSelectionConfig = {
+                              providerId: cand.providerId,
+                              modelId: cand.modelId,
+                              fallbackMode: aiConfig?.fallbackMode || 'ask',
+                              visionProviderId: aiConfig?.visionProviderId,
+                              visionModelId: aiConfig?.visionModelId,
+                              imageProviderId: aiConfig?.imageProviderId,
+                              imageModelId: aiConfig?.imageModelId,
+                            };
+                            onUpdateAiConfig(nextCfg);
+                            runPlatformDiagnosis(nextCfg);
+                          }
+                        : undefined
+                    }
+                    onOpenAiSettings={onOpenProviders}
+                  />
                 )}
 
                 {currentAiDiagnosis ? (

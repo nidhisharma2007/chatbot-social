@@ -207,7 +207,7 @@ export function computePlatformStats(
 
   const totalViews = rows.reduce((s, r) => s + r.views, 0);
   const totalReach = rows.reduce((s, r) => s + r.reach, 0);
-  const totalImpressions = rows.reduce((s, r) => s + (r.impressions || r.views), 0);
+  const totalImpressions = rows.reduce((s, r) => s + (r.impressions ?? 0), 0);
   const totalLikes = rows.reduce((s, r) => s + r.likes, 0);
   const totalComments = rows.reduce((s, r) => s + r.comments, 0);
   const totalShares = rows.reduce((s, r) => s + r.shares, 0);
